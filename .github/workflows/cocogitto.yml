@@ -19,6 +19,14 @@ jobs:
       - name: Conventional commit check
         uses: cocogitto/cocogitto-action@v3
 
+      - name: Check squash commit subject
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          printf 'Checking pull request title as the squash commit subject.\n'
+          cog verify -- "$PR_TITLE (#$PR_NUMBER)"
+
   # Optional. See "Opt in to a gate-passed comment" in nisavid/pipelines
   # docs/github-actions/required-gate.md.
   gate-passed:
