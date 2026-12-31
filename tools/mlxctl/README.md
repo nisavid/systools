@@ -465,6 +465,13 @@ Source tests and entry-point smoke checks do not qualify Apple-silicon
 installation or live inference; deployment changes still need the scoped
 checks in [`docs/deployment-contract.md`](docs/deployment-contract.md).
 
+The `runtime-bundles` workflow covers the tested runtime locks. On a hosted
+Apple-silicon runner it installs each one, starts it, and has a small model
+answer one request, with an image for MLX-VLM and OptiQ. It runs by hand and on
+pull requests that change a runtime lock, `bundles.json`, the test script, or
+the workflow. A virtual machine and a small model can miss problems that only
+show on real hardware or with large models.
+
 ## License
 
 mlxctl is available under the [MIT License](LICENSE).
