@@ -347,6 +347,22 @@ Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
 
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments are not affected. mlxctl will not remove a runtime that a
+service uses, so remove those services first, then create them again:
+
+```sh
+mlxctl service remove NAME
+mlxctl runtime remove INSTALLATION_ID   # from: mlxctl runtime list
+mlxctl runtime install optiq
+mlxctl service create NAME ...          # as under "Build and run several services"
+```
+
+For an exact custom version, add `--version VERSION` to `runtime install`.
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,
