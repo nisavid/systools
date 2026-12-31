@@ -55,9 +55,14 @@ MODELS = {
         "422de227b90002f443a21a58b1087f6ee7632731",
         reads_images=False,
     ),
+    # SmolVLM and other Idefics3 models do not load in the locked runtime:
+    # transformers 5.12.1 gates their image processor on torch, which the lock
+    # lacks. mlx-vlm ships its own for Qwen2-VL. MLX conversions of Qwen3.5 are
+    # no substitute, because mlx-vlm 0.6.4 shifts their norm weights again. A
+    # pass here does not cover image processors that come from transformers.
     "mlx_vlm": Model(
-        "mlx-community/SmolVLM-256M-Instruct-4bit",
-        "69cb5195f414ceb6398c5581254673d2c6c8d0d8",
+        "mlx-community/Qwen2-VL-2B-Instruct-4bit",
+        "01af461cdb9574acc09084a0ef94e216e142b085",
         reads_images=True,
     ),
     # OptiQ accepts images only for a model that ships its vision sidecar.
