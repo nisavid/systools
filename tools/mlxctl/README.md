@@ -467,7 +467,8 @@ checks in [`docs/deployment-contract.md`](docs/deployment-contract.md).
 
 The `runtime-bundles` workflow covers the tested runtime locks. On a hosted
 Apple-silicon runner it installs each one, starts it, and has a small model
-answer one request, with an image for MLX-VLM and OptiQ. It runs by hand and on
+answer: a text question for MLX-LM, and two image questions for MLX-VLM and
+OptiQ. It runs by hand and on
 pull requests that change a runtime lock, `bundles.json`, the test script, or
 the workflow. A virtual machine and a small model can miss problems that only
 show on real hardware or with large models.
