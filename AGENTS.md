@@ -45,9 +45,11 @@ Read the development section in `tools/mlxctl/README.md` for toolchain
 selection, supported interpreters, and what these checks establish. Keep
 local and hosted validation on these same scripts.
 
-A runtime bundle counts as tested only when its `runtime-bundles` job passed on
-the exact lock being merged. If models cannot run on the hosted runner, treat
-no bundle as tested and ask the maintainer about a real Mac.
+mlxctl presents every bundle in `bundles.json` as tested. Do not merge a change
+to a bundle or its lock until that runtime's `runtime-bundles` job has passed on
+the exact lock being merged. GitHub does not enforce this, because the job is not
+a required check. If models cannot run on the hosted runner, treat no bundle as
+tested and ask the maintainer about a real Mac.
 
 Changes to the deployment contract also require validation in the dotfiles
 repository and a scoped installation check.

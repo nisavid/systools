@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import struct
 import time
 import urllib.error
@@ -68,7 +69,6 @@ MODELS = {
 }
 
 # Two colors, so that a server which drops the image cannot pass by guessing.
-# Neither name is a substring of a word that a correct reply is likely to use.
 COLORS = {"green": b"\x00\xc8\x00", "blue": b"\x00\x00\xe0"}
 
 
@@ -123,8 +123,8 @@ def check_answer(response: dict, expected: str, rejected: tuple[str, ...]) -> st
 
     message = response["choices"][0]["message"]
     reply = str(message.get("content") or "").strip()
-    words = reply.lower()
-    if expected not in words or any(word in words for word in rejected):
+    words = set(re.findall(r"[a-z]+", reply.lower()))
+    if expected not in words or words & set(rejected):
         raise SystemExit(f"expected {expected!r}, got: {json.dumps(response)}")
     return reply
 
@@ -157,9 +157,9 @@ def answer(port: int, body: dict[str, object]) -> dict:
 
 
 def stop(server: ManagedProcess) -> None:
-    if server.poll() is not None:
-        return
-    server.terminate()
+    if server.poll() is None:
+        server.terminate()
+    # Waiting also drains the log of a server that has already exited.
     try:
         server.wait(30)
     except TimeoutError:
@@ -212,9 +212,11 @@ def run(runtime: str, work: Path) -> None:
             response = answer(port, request_body(model_path, content))
             replies.append(check_answer(response, expected, rejected))
     finally:
-        stop(server)
-        log = work / "logs" / f"{runtime}.log"
-        print(f"--- server log ---\n{log.read_text(errors='replace')[-20000:]}")
+        try:
+            stop(server)
+        finally:
+            log = work / "logs" / f"{runtime}.log"
+            print(f"--- server log ---\n{log.read_text(errors='replace')[-20000:]}")
     print(f"PASS {bundle.bundle_id}: the model replied {replies!r}")
 
 

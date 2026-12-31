@@ -38,6 +38,7 @@ jobs:
       - name: Install the runtime and get an answer from a model
         env:
           RUNTIME: ${{ matrix.runtime }}
+          UV_REQUIRE_HASHES: "true"
         run: |
           uv run --locked python scripts/test_runtime_bundle.py \
             "$RUNTIME" "$RUNNER_TEMP/runtime-bundle"
