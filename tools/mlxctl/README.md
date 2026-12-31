@@ -351,17 +351,46 @@ use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 
 mlxctl versions before this fix installed OptiQ with a launcher that points at a
 folder that no longer exists, so reinstall any OptiQ runtime they installed.
-Adopted environments are not affected. mlxctl will not remove a runtime that a
-service uses, so remove those services first, then create them again:
+Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
+keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
 
 ```sh
-mlxctl service remove NAME
-mlxctl runtime remove INSTALLATION_ID   # from: mlxctl runtime list
-mlxctl runtime install optiq
-mlxctl service create NAME ...          # as under "Build and run several services"
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
 ```
 
-For an exact custom version, add `--version VERSION` to `runtime install`.
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it. It and
+`runtime remove` ask you to confirm.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, run the custom steps first, then only the last two tested
+steps. Every service ends on the tested runtime; move any that should use the
+custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`.
 
 ## Understand the resource model
 
