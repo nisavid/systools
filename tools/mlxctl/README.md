@@ -356,6 +356,8 @@ keep your services, their settings, and your client configuration.
 
 First stop the Supervisor and update mlxctl from an updated checkout. A running
 Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
 
 ```sh
 mlxctl supervisor stop
@@ -365,8 +367,6 @@ mlxctl runtime list
 
 `runtime list` shows which OptiQ installations you have. `runtime update`
 installs the replacement if needed and moves every service to it.
-`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
-run the commands one at a time.
 
 For the tested installation:
 
@@ -386,9 +386,9 @@ mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version V
 mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
 ```
 
-If you have both, run only the first two custom steps, then all four tested
-steps. Every service ends on the tested runtime; move any that should use the
-custom one with `mlxctl runtime install optiq --version VERSION` and
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
 `mlxctl service edit NAME --runtime optiq-VERSION-custom`.
 
 Then run `mlxctl service start NAME`.
