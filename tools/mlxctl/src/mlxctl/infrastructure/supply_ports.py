@@ -16,6 +16,7 @@ from typing import Protocol, cast
 import tomlkit
 
 from mlxctl.application.config_schema import ConfiguredRuntime, MlxctlConfig
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.model_intelligence import (
     ModelIntelligence,
@@ -553,10 +554,17 @@ class RuntimeSupplyPort:
                     "publish desired state",
                 ),
             )
+            lock_sha256 = bundle.lock_sha256
+            if parameters.get("accept_existing") is True:
+                existing = self._existing_tested(bundle.bundle_id)
+                if existing is not None:
+                    return {
+                        **_runtime_result(existing, plan),
+                        "lock_sha256": lock_sha256,
+                    }
             installation = self._manager.install_tested(
                 bundle.bundle_id, self._installation_root
             )
-            lock_sha256 = bundle.lock_sha256
         elif channel == "custom":
             if version is None:
                 raise SupplyPortError("custom runtime installation requires version")
@@ -585,6 +593,45 @@ class RuntimeSupplyPort:
         result = _runtime_result(installation, plan)
         result["lock_sha256"] = lock_sha256
         return result
+
+    def _existing_tested(self, bundle_id: str) -> RuntimeInstallation | None:
+        """Return the bundle's installation if a fresh one would be no better.
+
+        A registered installation that fails is an error: services may use it. One
+        that mlxctl finished but never registered is left to the normal install,
+        which reports the folder that is in its way.
+        """
+
+        runtimes = (
+            self._config_store.load().value.runtimes
+            if self._config_store.exists
+            else {}
+        )
+        registered = (
+            _runtime_installation(runtimes, bundle_id)
+            if bundle_id in runtimes
+            else None
+        )
+        try:
+            verified = self._manager.verify_tested(bundle_id, self._installation_root)
+            self._validate_managed_installation(verified)
+            if registered is not None and registered != replace(
+                verified, capabilities=registered.capabilities
+            ):
+                raise SupplyPortError("it differs from its record in desired state")
+        except (OSError, ValueError) as error:
+            if registered is None:
+                return None
+            raise ApplicationError(
+                "runtime_unusable",
+                f"Runtime Installation {bundle_id} is registered but cannot be "
+                f"used: {error}",
+            ) from error
+        if verified != registered:
+            # Not registered yet, or registered by an mlxctl version that knew
+            # other launch options.
+            self.persist_runtime(self._config_store, verified)
+        return verified
 
     def _adopt(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         runtime = _required(parameters, "runtime")

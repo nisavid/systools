@@ -2,7 +2,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ from typing import cast
 import pytest
 
 from mlxctl.application.config_schema import validate_config
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.control_protocol import MAX_FRAME_BYTES
 from mlxctl.infrastructure.model_intelligence import (
@@ -36,6 +37,7 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeCatalogue,
     RuntimeInstallation,
     RuntimeManager,
+    RuntimeSupplyError,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import (
@@ -58,6 +60,16 @@ class FakeRuntimeManager:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.calls: list[tuple[object, ...]] = []
+        self.verified: RuntimeInstallation | Exception | None = None
+
+    def verify_tested(
+        self, bundle_id: str, installation_root: Path
+    ) -> RuntimeInstallation:
+        self.calls.append(("verify_tested", bundle_id, installation_root))
+        if isinstance(self.verified, Exception):
+            raise self.verified
+        assert self.verified is not None
+        return self.verified
 
     def install_tested(
         self, bundle_id: str, installation_root: Path
@@ -352,6 +364,105 @@ port = 8766
         assert result["lock_sha256"] == bundle.lock_sha256
         assert isinstance(result["plan"], Mapping)
         assert result["plan"]["operation"] == "install"
+
+    def _registered_optiq(self):
+        manager = FakeRuntimeManager(self.root / "runtimes")
+        port = RuntimeSupplyPort(
+            cast(RuntimeManager, manager), self.store, self.root / "runtimes"
+        )
+        installed = port.execute("runtime.install", {"runtime": "optiq"})
+        bundle_id = str(installed["bundle_id"])
+        manager.verified = manager._installation(
+            bundle_id, "optiq", str(installed["version"]), "tested", bundle_id=bundle_id
+        )
+        manager.calls.clear()
+        return port, manager, installed
+
+    def test_registered_runtime_is_checked_and_accepted_without_reinstalling(
+        self,
+    ) -> None:
+        port, manager, installed = self._registered_optiq()
+        before = self.store.load().revision
+
+        accepted = port.execute(
+            "runtime.install", {"runtime": "optiq", "accept_existing": True}
+        )
+
+        assert accepted == installed
+        assert [call[0] for call in manager.calls] == ["verify_tested"]
+        assert self.store.load().revision == before
+
+    def test_registered_runtime_is_refused_unless_a_fresh_one_would_pass(
+        self, subtests: pytest.Subtests
+    ) -> None:
+        port, manager, _installed = self._registered_optiq()
+        good = manager.verified
+        assert isinstance(good, RuntimeInstallation)
+        before = self.store.load().revision
+        request = {"runtime": "optiq", "accept_existing": True}
+
+        for reason, verified in (
+            ("launcher cannot run", RuntimeSupplyError("launcher cannot run")),
+            ("launcher is missing", FileNotFoundError("launcher is missing")),
+            ("differs from its record", replace(good, launcher=("/elsewhere",))),
+        ):
+            with subtests.test(reason=reason):
+                manager.verified = verified
+                with pytest.raises(ApplicationError, match=reason) as raised:
+                    port.execute("runtime.install", request)
+                assert raised.value.code == "runtime_unusable"
+
+        with subtests.test(reason="not installed by mlxctl"):
+            manager.verified = good
+            (good.root / ".mlxctl-runtime-owner.json").unlink()
+            with pytest.raises(ApplicationError) as raised:
+                port.execute("runtime.install", request)
+            assert raised.value.code == "runtime_unusable"
+
+        assert "install_tested" not in {call[0] for call in manager.calls}
+        assert self.store.load().revision == before
+
+    def test_finished_but_unregistered_runtime_is_checked_and_registered(self) -> None:
+        port, manager, installed = self._registered_optiq()
+        bundle_id = str(installed["bundle_id"])
+        port._remove_runtime_record(bundle_id)
+
+        accepted = port.execute(
+            "runtime.install", {"runtime": "optiq", "accept_existing": True}
+        )
+
+        assert accepted == installed
+        assert [call[0] for call in manager.calls] == ["verify_tested"]
+        assert bundle_id in self.store.load().value.runtimes
+
+    def test_unfinished_unregistered_runtime_is_left_to_the_normal_install(
+        self,
+    ) -> None:
+        port, manager, installed = self._registered_optiq()
+        port._remove_runtime_record(str(installed["bundle_id"]))
+        (Path(str(installed["root"])) / ".mlxctl-runtime-owner.json").unlink()
+
+        with pytest.raises(FileExistsError):
+            port.execute(
+                "runtime.install", {"runtime": "optiq", "accept_existing": True}
+            )
+
+        assert [call[0] for call in manager.calls] == [
+            "verify_tested",
+            "install_tested",
+        ]
+
+    def test_accepting_a_registered_runtime_records_newly_known_options(self) -> None:
+        port, manager, installed = self._registered_optiq()
+        assert isinstance(manager.verified, RuntimeInstallation)
+        manager.verified = replace(
+            manager.verified, capabilities=frozenset({"model", "host", "port", "mtp"})
+        )
+
+        port.execute("runtime.install", {"runtime": "optiq", "accept_existing": True})
+
+        runtime = self.store.load().value.runtimes[str(installed["bundle_id"])]
+        assert "mtp" in runtime.capabilities
 
     def test_runtime_install_initializes_supported_v1_desired_state(self) -> None:
         store = ConfigStore(self.root / "fresh.toml", validate_config)
