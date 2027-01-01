@@ -3,8 +3,10 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from huggingface_hub.errors import CacheNotFound
 
 from mlxctl.infrastructure.model_supply import (
     CachedRevision,
@@ -307,6 +309,9 @@ class TestHuggingFaceHubClient:
                 )
                 inventory = client.cache_inventory()
                 plan = client.plan_cache_deletion(("b" * 40,))
+                scan = Mock(side_effect=CacheNotFound("no cache folder", "hub"))
+                patch.setattr(module, "scan_cache_dir", scan)
+                assert client.cache_inventory().revisions == ()
 
             assert records[0].repo_id == "mlx-community/Qwen"
             assert records[0].gated == "manual"

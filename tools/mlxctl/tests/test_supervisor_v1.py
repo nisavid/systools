@@ -374,6 +374,7 @@ class TestSupervisor:
 
         assert result.run.state == ServiceRunState.REJECTED
         assert "mtp is unavailable" in (result.run.error or "")
+        assert result.launch_problem == LaunchProblem("mtp is unavailable")
         assert self.processes.launched == []
 
         with pytest.raises(CapabilityValidationError, match="exact capabilities: mtp"):
@@ -514,6 +515,12 @@ class TestSupervisor:
         other.start()
         assert self.processes.attached == []
         assert process.running
+
+        self.probe.identities[1234] = identity
+        self.runtime.error = RuntimeError("an adapter failed")
+        self.pressure.level = PressureLevel.CRITICAL
+        assert self.supervisor.maintain().stopped_services == ("coding",)
+        assert not process.running
 
     def test_start_says_whether_the_live_run_has_the_current_configuration(self):
         first = self.supervisor.start_service("coding")

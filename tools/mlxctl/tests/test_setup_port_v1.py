@@ -495,7 +495,7 @@ class TestSetupOperationPort:
         assert calls.count("service.start") == starts
         assert self.verifier.calls == []
 
-    @pytest.mark.parametrize("state", ["starting", "ready", "unhealthy"])
+    @pytest.mark.parametrize("state", ["starting", "ready", "unhealthy", "rejected"])
     @pytest.mark.parametrize(
         ("unusable", "code"),
         [

@@ -473,8 +473,13 @@ class SetupOperationPort:
                 unusable = problem.get("unusable")
                 raise ApplicationError(
                     f"{unusable}_unusable" if unusable else "launch_unavailable",
-                    f"Inference Service {service!r} runs, but it could not be started "
-                    f"again: {problem.get('reason')}",
+                    f"Inference Service {service!r} "
+                    + (
+                        "cannot be started"
+                        if state == "rejected"
+                        else "runs, but it could not be started again"
+                    )
+                    + f": {problem.get('reason')}",
                 )
             if state == "ready" and matches is True:
                 return result

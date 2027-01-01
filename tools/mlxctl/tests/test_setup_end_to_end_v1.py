@@ -1,7 +1,7 @@
 """Guided setup through the production composition of the CLI and mlxd.
 
 Only these are replaced: what the Mac reports about itself, downloads (uv and the
-Hub), the probe of an installed runtime, launchctl, model processes, the Codex
+Hub, whose cache folder is scanned for real), the probe of an installed runtime, launchctl, model processes, the Codex
 executable, and the reply to the verification request. The control socket, the Gateway, desired state,
 operational state, and client files are real, inside a temporary home.
 """
@@ -25,6 +25,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from huggingface_hub import scan_cache_dir
 
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.setup import SetupPreflight
@@ -33,8 +34,8 @@ from mlxctl.infrastructure.launchd import CommandResult
 from mlxctl.infrastructure.local_backend import LocalOperationBackend
 from mlxctl.infrastructure.model_intelligence import EvidenceState, TrustSignal
 from mlxctl.infrastructure.model_supply import (
-    CachedRevision,
     CacheInventory,
+    HuggingFaceHubClient,
     VerificationResult,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort
@@ -88,6 +89,7 @@ class Mac:
         self.runtime_downloads = 0
         self.model_downloads = 0
         self.launches: list[tuple[str, ...]] = []
+        self.surviving: dict[int, FakeProcess] = {}
         self.load_seconds = 0.0
         self.requests = 0
         self.upstream_port: int | None = None
@@ -284,19 +286,7 @@ class FakeHub:
         return VerificationResult("complete", "cache-completeness", ())
 
     def cache_inventory(self) -> CacheInventory:
-        return CacheInventory(
-            tuple(
-                CachedRevision(
-                    f"{repo}@{path.name}", repo, path.name, path, 1, "test", True
-                )
-                for path in self._cache.glob("*/snapshots/*")
-                for repo in [
-                    path.parents[1].name.removeprefix("models--").replace("--", "/")
-                ]
-            ),
-            "test",
-            (),
-        )
+        return HuggingFaceHubClient().cache_inventory()
 
 
 class FakeModelIntelligence:
@@ -346,8 +336,8 @@ class FakeProcesses:
         self._mac.launched_at = time.monotonic()
         return FakeProcess(1000 + len(self._mac.launches))
 
-    def attach(self, _pid: int) -> None:
-        return None
+    def attach(self, pid: int) -> FakeProcess | None:
+        return self._mac.surviving.get(pid)
 
 
 @pytest.fixture
@@ -379,6 +369,10 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
         for name, replacement in replaced.items():
             monkeypatch.setattr(production, name, replacement)
         monkeypatch.setattr(production_host.httpx, "post", mac.post)
+        monkeypatch.setattr(
+            "huggingface_hub.scan_cache_dir",
+            partial(scan_cache_dir, cache_dir=mac.home / "hub"),
+        )
 
         monkeypatch.setattr(
             client_integrations,
@@ -675,13 +669,22 @@ def run_repairs(mac: Mac, commands: Sequence[str]) -> None:
             mac.stop_daemon()  # waits for it to exit
 
 
+MODEL_IS_MISSING = f"model installation '{SERVICE}-70a3aa32c7fe' is unavailable"
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["running", "stopped"])
 @pytest.mark.parametrize(
     ("damage", "code", "reason"),
     [
         (
+            lambda mac: [shutil.rmtree(path) for path in mac.home.glob("hub/*")],
+            "model_unusable",
+            MODEL_IS_MISSING,
+        ),
+        (
             lambda mac: shutil.rmtree(mac.home / "hub"),
             "model_unusable",
-            f"model installation '{SERVICE}-70a3aa32c7fe' is unavailable",
+            MODEL_IS_MISSING,
         ),
         (
             lambda mac: (mac.paths.runtime_dir / BUNDLE / "bin/optiq").unlink(),
@@ -689,12 +692,14 @@ def run_repairs(mac: Mac, commands: Sequence[str]) -> None:
             "runtime launcher is not inside the exact installation: ",
         ),
     ],
-    ids=["model", "runtime"],
+    ids=["model", "cache-folder", "runtime"],
 )
-def test_setup_says_why_a_running_service_could_not_be_started_again(
-    mac: Mac, damage: Callable[[Mac], object], code: str, reason: str
+def test_setup_says_why_a_service_cannot_be_started_now(
+    mac: Mac, damage: Callable[[Mac], object], code: str, reason: str, stopped: bool
 ) -> None:
     mac.setup()
+    if stopped:
+        mac.confirm(mac.preview("service.stop", resource=SERVICE), resource=SERVICE)
     damage(mac)
 
     with pytest.raises(ApplicationError) as raised:
@@ -702,7 +707,8 @@ def test_setup_says_why_a_running_service_could_not_be_started_again(
 
     assert raised.value.code == code
     assert reason in raised.value.message
-    assert "earlier configuration" not in raised.value.message
+    assert ("cannot be started:" in raised.value.message) is stopped
+    assert ("runs, but it could not be" in raised.value.message) is not stopped
     assert mac.requests == 1
 
     *repairs, again = raised.value.next_actions
@@ -710,6 +716,41 @@ def test_setup_says_why_a_running_service_could_not_be_started_again(
     run_repairs(mac, repairs)
     assert mac.setup()["state"] == "complete"
     assert mac.requests == 2
+
+
+def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
+    mac: Mac,
+) -> None:
+    mac.setup()
+    store = OperationalStateStore(mac.paths.state_db)
+    runs = store.snapshots("service_run")
+    (live,) = (item for item in runs if item["state"] == "ready")
+    mac.stop_daemon()
+    # As if mlxd had ended without stopping the model process.
+    pid = cast(int, live["pid"])
+    process = mac.surviving[pid] = FakeProcess(pid)
+    store.put_snapshot({**live, "version": "recovered"})
+    shutil.rmtree(mac.home / "hub")
+    mac.confirm(mac.preview("supervisor.start"))
+    assert process.poll() is None
+
+    mac.pressure = "critical"
+
+    deadline = time.monotonic() + 15
+    while process.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert process.poll() is not None
+
+
+def test_removal_works_without_the_model_cache(mac: Mac) -> None:
+    mac.setup()
+    shutil.rmtree(mac.home / "hub")
+
+    removal = mac.preview("remove")
+
+    assert ready(removal) == REMOVAL
+    assert removal["retained_paths"] == []
+    assert mac.confirm(removal)["state"] == "complete"
 
 
 def test_step_that_failed_partway_runs_again_for_the_first_choice(mac: Mac) -> None:

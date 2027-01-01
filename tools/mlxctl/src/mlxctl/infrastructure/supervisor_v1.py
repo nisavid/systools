@@ -83,6 +83,11 @@ class LaunchProblem:
     reason: str
     unusable: str = ""  # as in CapabilityValidationError
 
+    @classmethod
+    def of(cls, error: ValueError) -> LaunchProblem:
+        reason = f"{error}: {error.__cause__}" if error.__cause__ else str(error)
+        return cls(reason, getattr(error, "unusable", ""))
+
 
 @dataclass(frozen=True, slots=True)
 class ServiceTransition:
@@ -411,7 +416,12 @@ class Supervisor:
                 )
                 self._persist_run_locked(self._runs[name])
                 self._finish_operation_locked(operation_id, rejected.state.value)
-                return ServiceTransition(operation_id, rejected, needs_start)
+                return ServiceTransition(
+                    operation_id,
+                    rejected,
+                    needs_start,
+                    launch_problem=LaunchProblem.of(error),
+                )
 
             starting = ServiceRunStatus(
                 name, run_id, ServiceRunState.STARTING, upstream_port=port
@@ -671,7 +681,12 @@ class Supervisor:
                         )
                         self._gateway.set_route(route, "stopped", None)
                     else:
-                        matches, _problem = self._compare_locked(run, service)
+                        # A recovered run has no launch to compare, only its service.
+                        matches = (
+                            run.service == service
+                            if run.launch is None
+                            else self._compare_locked(run, service)[0]
+                        )
                         if matches is False and not self._gateway.is_busy(
                             self._gateway_route(run.service)
                         ):
@@ -718,8 +733,7 @@ class Supervisor:
                 service, "127.0.0.1", run.status.upstream_port
             )
         except (CapabilityValidationError, ValueError) as error:
-            reason = f"{error}: {error.__cause__}" if error.__cause__ else str(error)
-            return None, LaunchProblem(reason, getattr(error, "unusable", ""))
+            return None, LaunchProblem.of(error)
         return None if run.launch is None else launch == run.launch, None
 
     def list_routes(self) -> tuple[GatewayRoute, ...]:
