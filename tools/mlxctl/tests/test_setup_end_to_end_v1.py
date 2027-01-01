@@ -18,9 +18,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -63,6 +64,12 @@ STEPS = [
 ]
 
 
+def free_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
 class Mac:
     """A Mac with a user who runs mlxctl commands on it."""
 
@@ -71,9 +78,7 @@ class Mac:
         self.paths = MlxctlPaths(
             root / "config", root / "state", root / "data", root / "logs"
         )
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            self.port = int(listener.getsockname()[1])
+        self.port = free_port()
         self.free_bytes = 200 * GIB
         self.online = True
         self.reply = "mlxctl ready"
@@ -84,6 +89,8 @@ class Mac:
         self.model_downloads = 0
         self.launches: list[tuple[str, ...]] = []
         self.load_seconds = 0.0
+        self.requests = 0
+        self.upstream_port: int | None = None
         self.launched_at = 0.0
         self.registered = False
         self._daemon: threading.Thread | None = None
@@ -191,13 +198,22 @@ class Mac:
 
     def stop_daemon(self) -> None:
         if self._daemon is not None:
-            self._stop_daemon()
+            if self._daemon.is_alive():
+                self._stop_daemon()
             self._daemon.join(30)
             assert not self._daemon.is_alive()
             self._daemon = None
 
-    def post(self, url: str, **_kwargs: object) -> httpx.Response:
+    def post(self, url: str, **options: Any) -> httpx.Response:
         assert url == f"http://127.0.0.1:{self.port}/v1/chat/completions"
+        self.requests += 1
+        if "verify.request" in self.during:
+            self.during.pop("verify.request")()
+        if self.upstream_port is not None:
+            with httpx.Client(trust_env=False) as client:
+                return client.post(
+                    url, json=options["json"], headers=options["headers"]
+                )
         reply = "wrong" if self.fail == "verify.request" else self.reply
         return httpx.Response(
             200,
@@ -322,7 +338,7 @@ class FakeProcesses:
         self._mac = mac
 
     def allocate_loopback_port(self, _host: str) -> int:
-        return 9
+        return self._mac.upstream_port or 9
 
     def launch(self, argv: Sequence[str], _environment) -> FakeProcess:
         self._mac._hook("service.start")
@@ -395,9 +411,17 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
 
         def client_execute(port, operation, parameters):
             mac._hook(operation)
+            mac._hook(f"{operation}.{parameters.get('client')}")
             return configure_client(port, operation, parameters)
 
         monkeypatch.setattr(ClientOperationPort, "execute", client_execute)
+        remove_state = production_host.OwnedStateRemover.execute
+
+        def state_execute(remover, operation, parameters):
+            mac._hook(operation)
+            return remove_state(remover, operation, parameters)
+
+        monkeypatch.setattr(production_host.OwnedStateRemover, "execute", state_execute)
         yield mac
         mac.fail = None
         mac.stop_daemon()
@@ -415,6 +439,9 @@ def ready(preview: Mapping[str, object]) -> list[str]:
 def changes(preview: Mapping[str, object]) -> dict[str, dict]:
     desired = cast(Mapping[str, Sequence[dict]], preview["desired_state"])
     return {change["setting"]: change for change in desired["changes"]}
+
+
+ALWAYS = ["service.start", "verify.request"]
 
 
 def test_new_user_gets_a_working_service_and_a_rerun_changes_nothing(mac: Mac) -> None:
@@ -435,9 +462,10 @@ def test_new_user_gets_a_working_service_and_a_rerun_changes_nothing(mac: Mac) -
 
     before = mac.paths.config_file.read_bytes()
     rerun = mac.preview()
-    assert ready(rerun) == []
+    assert ready(rerun) == ALWAYS
     assert changes(rerun) == {}
     assert mac.confirm(rerun)["state"] == "complete"
+    assert mac.requests == 2
     assert mac.paths.config_file.read_bytes() == before
     assert (mac.runtime_downloads, mac.model_downloads, len(mac.launches)) == (1, 1, 1)
 
@@ -468,7 +496,10 @@ def test_setup_that_fails_at_a_step_continues_there(mac: Mac, step: str) -> None
 
     mac.fail = None
     rerun = mac.preview(**trusted)
-    assert ready(rerun) == steps[steps.index(step) :]
+    assert (
+        ready(rerun)
+        == steps[steps.index(min(step, "service.start", key=steps.index)) :]
+    )
     assert mac.confirm(rerun, **trusted)["state"] == "complete"
     assert (mac.runtime_downloads, mac.model_downloads) == (1, 1)
 
@@ -553,6 +584,21 @@ def test_a_change_during_a_download_stops_setup(
     )
 
 
+@pytest.mark.parametrize("change", CHANGES_DURING_SETUP)
+def test_a_change_during_the_last_step_is_not_reported_as_complete(
+    mac: Mac, change: str
+) -> None:
+    edit, named = CHANGES_DURING_SETUP[change]
+    mac.during["verify.request"] = partial(edit, mac)
+
+    with pytest.raises(ApplicationError) as raised:
+        mac.setup()
+
+    assert raised.value.code == "plan_changed"
+    assert raised.value.message.startswith("Setup ran every step, but")
+    assert named in raised.value.message
+
+
 def test_a_change_between_review_and_confirmation_is_refused(mac: Mac) -> None:
     mac.paths.prepare()
     mac.paths.config_file.write_text("schema_version = 1\n")
@@ -591,20 +637,117 @@ def test_plan_shows_the_service_it_replaces(mac: Mac) -> None:
     assert mac.config["services"][SERVICE] == change["after"]
 
 
-def test_setup_waits_for_the_run_that_the_supervisor_replaces(mac: Mac) -> None:
+def test_setup_waits_for_the_run_with_the_reviewed_configuration(mac: Mac) -> None:
     mac.setup()
     mac.load_seconds = 1.5
 
-    def until_replaced() -> None:
-        deadline = time.monotonic() + 30
-        while len(mac.launches) < 2:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
-
-    mac.during["client.configure"] = until_replaced
-
     assert mac.setup(capacity="long-context")["state"] == "complete"
+
     assert len(mac.launches) == 2
+    assert "196608" in mac.launches[-1]
+
+
+def test_setup_fails_when_only_the_earlier_configuration_runs(mac: Mac) -> None:
+    mac.setup()
+    mac.fail = "service.start"
+
+    with pytest.raises(ApplicationError, match="did not start; its run is failed"):
+        mac.setup(capacity="long-context")
+
+    mac.fail = None
+    preview = mac.preview()
+    assert ready(preview)[-2:] == ALWAYS
+    assert mac.confirm(preview)["state"] == "complete"
+    assert "131072" in mac.launches[-1]
+    assert mac.requests == 2
+
+
+def test_step_that_failed_partway_runs_again_for_the_first_choice(mac: Mac) -> None:
+    mac.setup()
+    codex = mac.home / ".codex/config.toml"
+    first = codex.read_text()
+    mac.fail = "client.configure.hindsight"
+    with pytest.raises(ApplicationError, match=r"client\.configure"):
+        mac.setup(capacity="long-context")
+    assert codex.read_text() != first
+    mac.fail = None
+
+    preview = mac.preview()
+    assert "client.configure" in ready(preview)
+    assert mac.confirm(preview)["state"] == "complete"
+    assert codex.read_text() == first
+
+
+def test_setup_starts_a_service_that_was_stopped(mac: Mac) -> None:
+    mac.setup()
+    mac.confirm(mac.preview("service.stop", resource=SERVICE), resource=SERVICE)
+
+    preview = mac.preview()
+    assert ready(preview) == ALWAYS
+    assert mac.confirm(preview)["state"] == "complete"
+    assert (len(mac.launches), mac.requests) == (2, 2)
+
+
+def test_setup_does_not_finish_with_another_gateway_configured(mac: Mac) -> None:
+    mac.setup()
+    text = mac.paths.config_file.read_text()
+    mac.paths.config_file.write_text(text.replace(f"port = {mac.port}", "port = 9"))
+
+    with pytest.raises(ApplicationError) as raised:
+        mac.setup()
+
+    assert raised.value.code == "gateway_differs"
+    assert "127.0.0.1 port 9" in raised.value.message
+    assert f"127.0.0.1 port {mac.port}" in raised.value.message
+    assert mac.requests == 1
+    assert raised.value.next_actions == (
+        "mlxctl supervisor stop",
+        f"mlxctl gateway configure --host 127.0.0.1 --port {mac.port}",
+        "mlxctl setup",
+    )
+    mac.confirm(mac.preview("supervisor.stop"))
+    mac.stop_daemon()  # waits for it to exit
+    endpoint = {"host": "127.0.0.1", "port": mac.port}
+    mac.confirm(mac.preview("gateway.configure", **endpoint), **endpoint)
+    assert mac.setup()["state"] == "complete"
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["content-length"]))
+        reply = json.dumps({"choices": [{"message": {"content": "mlxctl ready"}}]})
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply.encode())
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def test_changed_endpoint_answers_requests_when_setup_finishes(mac: Mac) -> None:
+    """The verification request goes through the real Gateway here."""
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        mac.upstream_port = upstream.server_port
+        mac.setup()
+        earlier, mac.port = mac.port, free_port()
+
+        preview = mac.preview()
+        assert ready(preview) == [
+            "gateway.configure",
+            "supervisor.activate",
+            "client.configure",
+            *ALWAYS,
+        ]
+        assert mac.confirm(preview)["state"] == "complete"
+        upstream.shutdown()
+
+    assert mac.requests == 2
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", earlier), timeout=5)
 
 
 def test_returning_to_the_first_choice_runs_what_the_plan_shows(mac: Mac) -> None:
@@ -616,7 +759,7 @@ def test_returning_to_the_first_choice_runs_what_the_plan_shows(mac: Mac) -> Non
     preview = mac.preview(capacity="balanced")
     result = mac.confirm(preview, capacity="balanced")
 
-    assert ready(preview) == ["service.configure", "client.configure", "service.start"]
+    assert ready(preview) == ["service.configure", "client.configure", *ALWAYS]
     assert list(result["results"]) == ready(preview)
     assert mac.config == balanced
 
@@ -634,6 +777,25 @@ def test_low_disk_stops_a_new_user_but_not_a_rerun(mac: Mac) -> None:
     mac.free_bytes = 4 * GIB
 
     assert mac.setup()["state"] == "complete"
+
+
+def test_disk_for_the_model_is_not_needed_once_it_is_installed(mac: Mac) -> None:
+    model = {
+        "repository": "mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit",
+        "revision": "70a3aa32c7feef511182bf16aa332f37e8d82014",
+        "alias": SERVICE,
+    }
+    mac.paths.prepare()
+    mac.paths.config_file.write_text("schema_version = 1\n")
+    mac.confirm(mac.preview("model.install", **model), **model)
+    mac.free_bytes = 4 * GIB
+
+    preview = mac.preview()
+
+    assert "runtime.install" in ready(preview)
+    assert preview["disk"]["required_bytes"] is None
+    assert preview["disk"]["description"].startswith("Not checked: the model is")
+    assert mac.confirm(preview)["state"] == "complete"
 
 
 def test_expert_plan_says_that_an_unknown_models_disk_is_not_checked(mac: Mac) -> None:
@@ -660,7 +822,7 @@ def crash_before_runtime_evidence(mac: Mac, monkeypatch: pytest.MonkeyPatch) -> 
     record = OperationalSetupEvidenceStore.record
 
     def crash(store, evidence):
-        if evidence.step_id == "runtime.install":
+        if (evidence.step_id, evidence.state) == ("runtime.install", "complete"):
             raise Crash
         return record(store, evidence)
 
@@ -681,6 +843,25 @@ def test_crash_before_the_runtime_is_recorded_does_not_block_a_rerun(
     assert changes(rerun)[f"runtimes.{BUNDLE}"]["action"] == "keep"
     assert mac.confirm(rerun)["state"] == "complete"
     assert mac.runtime_downloads == 1
+
+
+def test_plan_shows_that_the_registered_capabilities_change(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crash_before_runtime_evidence(mac, monkeypatch)
+    probed = mac.config["runtimes"][BUNDLE]["capabilities"]
+    text = mac.paths.config_file.read_text()
+    assert text.count('"mtp", ') == 1
+    mac.paths.config_file.write_text(text.replace('"mtp", ', ""))
+
+    preview = mac.preview()
+    change = changes(preview)[f"runtimes.{BUNDLE}"]
+    assert change["action"] == "replace"
+    assert "mtp" not in change["before"]["capabilities"]
+    assert change["after"]["capabilities"] == ["<probed during installation>"]
+
+    assert mac.confirm(preview)["state"] == "complete"
+    assert mac.config["runtimes"][BUNDLE]["capabilities"] == probed
 
 
 @pytest.mark.parametrize("damage", ["launcher", "packages"])
@@ -753,6 +934,28 @@ REMOVAL = [
     "client.remove",
     "state.remove",
 ]
+
+
+@pytest.mark.parametrize("step", ["client.remove", "state.remove"])
+def test_setup_restores_what_an_interrupted_removal_undid(mac: Mac, step: str) -> None:
+    mac.setup()
+    clients = mac.config["clients"]
+    codex = mac.home / ".codex/config.toml"
+    configured = codex.read_text()
+    mac.fail = step
+    with pytest.raises(ApplicationError, match=step.replace(".", r"\.")):
+        mac.confirm(mac.preview("remove"))
+    mac.fail = None
+    assert not mac.registered
+
+    preview = mac.preview()
+    assert ready(preview) == ["supervisor.activate", "client.configure", *ALWAYS]
+    assert mac.confirm(preview)["state"] == "complete"
+
+    assert mac.registered
+    assert (len(mac.launches), mac.requests) == (2, 2)
+    assert mac.config["clients"] == clients
+    assert codex.read_text() == configured
 
 
 @pytest.fixture

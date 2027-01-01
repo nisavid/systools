@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, overload
 
@@ -90,6 +91,8 @@ def plain(value: object) -> object:
         return {str(key): plain(item) for key, item in value.items()}
     if isinstance(value, (tuple, list, frozenset, set)):
         return [plain(item) for item in value]
+    if isinstance(value, Enum):
+        return value.value
     if isinstance(value, Path):
         return str(value)
     return value

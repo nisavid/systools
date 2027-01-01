@@ -195,7 +195,7 @@ class TestSetupV1:
         )
         assert expert.profile_name == "custom"
 
-    def test_disk_is_required_only_until_the_runtime_and_model_are_installed(
+    def test_disk_is_required_only_until_the_model_is_installed(
         self, subtests: pytest.Subtests
     ) -> None:
         planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
@@ -209,7 +209,6 @@ class TestSetupV1:
             for artifacts in (
                 InstalledArtifacts(),
                 InstalledArtifacts(runtime=True),
-                InstalledArtifacts(model=True),
             ):
                 with (
                     subtests.test(request=request, artifacts=artifacts),
@@ -222,13 +221,18 @@ class TestSetupV1:
                     )
             with subtests.test(request=request, artifacts="enough disk"):
                 planner.plan(enough, request)
-            with subtests.test(request=request, artifacts="both installed"):
-                plan = planner.plan(
-                    short,
-                    request,
-                    installed=lambda _selection: InstalledArtifacts(True, True),
-                )
-                assert "installed" in plan.disk.description
+            for artifacts, required, description in (
+                (InstalledArtifacts(model=True), None, "Not checked: the model is"),
+                (InstalledArtifacts(True, True), 0, "No more disk is needed"),
+            ):
+                with subtests.test(request=request, artifacts=artifacts):
+                    plan = planner.plan(
+                        short,
+                        request,
+                        installed=lambda _selection, found=artifacts: found,
+                    )
+                    assert plan.disk.required_bytes == required
+                    assert plan.disk.description.startswith(description)
 
     def test_users_own_model_is_not_held_to_the_recommended_models_disk(self) -> None:
         planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
@@ -436,8 +440,9 @@ class TestSetupV1:
             ]
             runs.append((shown, executed))
 
-        changed = ["service.configure", "service.start"]
-        assert [executed for _shown, executed in runs[1:]] == [changed, changed, []]
+        always = ["service.start", "verify.request"]
+        changed = ["service.configure", *always]
+        assert [executed for _shown, executed in runs[1:]] == [changed, changed, always]
         assert all(shown == executed for shown, executed in runs)
 
     def test_changed_supervisor_protocol_invalidates_old_activation_evidence(
@@ -460,7 +465,7 @@ class TestSetupV1:
         assert activation.state == StepState.READY
         assert activation.fingerprint != old_fingerprint
 
-    def test_apply_records_only_completed_steps_before_a_failure(self) -> None:
+    def test_step_that_fails_is_recorded_as_due(self) -> None:
         facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)
         plan = self.planner.plan(facts)
         recorded: list[SetupEvidence] = []
@@ -474,11 +479,18 @@ class TestSetupV1:
             self.planner.apply(plan, execute, record=recorded.append)
 
         assert failure.value.step_id == "model.install"
-        assert [item.step_id for item in recorded] == [
-            "preflight",
-            "gateway.configure",
-            "supervisor.activate",
-            "runtime.install",
+        assert [(item.step_id, item.state) for item in recorded] == [
+            *(
+                (step_id, state)
+                for step_id in (
+                    "preflight",
+                    "gateway.configure",
+                    "supervisor.activate",
+                    "runtime.install",
+                )
+                for state in (StepState.READY, StepState.COMPLETE)
+            ),
+            ("model.install", StepState.READY),
         ]
 
     def test_offline_plan_exposes_evidence_and_blocks_missing_network_artifacts(

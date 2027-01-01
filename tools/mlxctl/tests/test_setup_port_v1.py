@@ -50,6 +50,10 @@ class FakeEvidenceStore:
         self.items.append(evidence)
 
 
+def started(state, matches=True):
+    return {"run": {"state": state}, "matches_configuration": matches}
+
+
 class FakeDesiredState:
     """Desired state that nobody else changes; the real one has its own tests."""
 
@@ -64,7 +68,10 @@ class FakeDesiredState:
     def review(self, plan, material):
         return self
 
-    def guard(self):
+    def guard(self, *, finished=False):
+        pass
+
+    def require_gateway(self):
         pass
 
     def confirm(self, operation, parameters):
@@ -174,7 +181,7 @@ class TestSetupOperationPort:
         )
         self.config = FakeOwner()
         self.clients = FakeOwner()
-        self.supervisor = FakeOwner({"service.start": {"run": {"state": "ready"}}})
+        self.supervisor = FakeOwner({"service.start": started("ready")})
         self.verifier = FakeOwner(
             {"verify.request": {"ok": True, "text": "mlxctl ready"}}
         )
@@ -350,8 +357,11 @@ class TestSetupOperationPort:
         assert self.verifier.calls[-1][0] == "verify.request"
         assert self.verifier.calls[-1][1]["model"] == "engineering"
         assert {call[1]["service"] for call in self.clients.calls} == {"coding"}
-        assert len(self.evidence.items) == 9
-        verification_evidence = self.evidence.items[-1].detail
+        assert [
+            item.step_id for item in self.evidence.items if item.state == "complete"
+        ] == list(step_states(preview))[:-2]
+        assert isinstance(result["evidence"], list)
+        verification_evidence = result["evidence"][-1]["detail"]
         assert "mlxctl ready" not in verification_evidence
         assert "response_sha256" in verification_evidence
 
@@ -452,7 +462,7 @@ class TestSetupOperationPort:
     ):
         remaining = iter(states)
         self.supervisor = FakeOwner(
-            {"service.start": lambda _parameters: {"run": {"state": next(remaining)}}}
+            {"service.start": lambda _parameters: started(next(remaining))}
         )
         _preview, run = self._run()
 
@@ -464,6 +474,26 @@ class TestSetupOperationPort:
 
         calls = [name for name, _parameters in self.supervisor.calls]
         assert calls.count("service.start") == starts
+
+    @pytest.mark.parametrize(
+        ("matches", "starts", "message"),
+        [
+            (False, 120, "still runs with an earlier configuration"),
+            (None, 1, "run `mlxctl service restart coding` first"),
+        ],
+    )
+    def test_setup_does_not_accept_a_run_with_another_configuration(
+        self, matches, starts, message
+    ):
+        self.supervisor = FakeOwner({"service.start": started("ready", matches)})
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError, match=message):
+            run()
+
+        calls = [name for name, _parameters in self.supervisor.calls]
+        assert calls.count("service.start") == starts
+        assert self.verifier.calls == []
 
     def test_interrupted_setup_says_how_to_continue(self):
         self.model = FakeOwner(fail="model.install")
@@ -575,7 +605,9 @@ class TestSetupOperationPort:
                 },
             )
         assert raised.value.code == "setup_interrupted"
-        assert [item.step_id for item in self.evidence.items] == [
+        assert [
+            item.step_id for item in self.evidence.items if item.state == "complete"
+        ] == [
             "preflight",
             "gateway.configure",
             "supervisor.activate",
@@ -660,7 +692,8 @@ class TestSetupOperationPort:
 
         assert runtimes == ["optiq-1", "mlx_lm-2", "optiq-3"]
         rerun = self.port(evidence=evidence).preview({"selection": selection()})
-        assert set(step_states(rerun).values()) == {"complete"}
+        ready = [step for step, state in step_states(rerun).items() if state == "ready"]
+        assert ready == ["service.start", "verify.request"]
 
     def test_offline_missing_artifacts_block_before_any_owner_runs(self):
         port = self.port()
@@ -807,7 +840,11 @@ class TestSetupOperationPort:
         )
 
         assert list(dict.fromkeys(ran)) == planned
-        assert state.snapshots() == before
+        added = state.snapshots()[len(before) :]
+        assert [(item["kind"], item["id"], item["state"]) for item in added] == [
+            ("setup_evidence", "supervisor.activate", "ready"),
+            ("setup_evidence", "client.configure", "ready"),
+        ]
 
     def test_operational_evidence_adapter_round_trips_content_free_evidence(self):
         state = FakeOperationalState()

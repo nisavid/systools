@@ -12,14 +12,8 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import fields, is_dataclass
-from enum import Enum
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, overload
+from typing import Protocol, cast
 from uuid import uuid4
-
-if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
 
 from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import (
@@ -36,6 +30,7 @@ from mlxctl.application.setup import (
     SetupRequest,
     StepState,
 )
+from mlxctl.infrastructure.mutation_plan import plain as _plain
 from mlxctl.infrastructure.setup_desired_state import (
     client_parameters,
     gateway_parameters,
@@ -118,7 +113,9 @@ class StateReview(Protocol):
     @property
     def runtime_id(self) -> str: ...
 
-    def guard(self) -> None: ...
+    def guard(self, *, finished: bool = False) -> None: ...
+
+    def require_gateway(self) -> None: ...
 
     def confirm(
         self, operation: str, parameters: Mapping[str, object]
@@ -233,6 +230,7 @@ class SetupOperationPort:
                 execute_step,
                 record=self._evidence.record,
             )
+            review.guard(finished=True)
         except PlanExecutionError as error:
             raise _setup_failure(error, plan.selection, review.runtime_id) from error
         return {
@@ -264,7 +262,9 @@ class SetupOperationPort:
             return SetupEvidence.complete(step, _json({"result": result}))
 
         try:
-            execution = self._planner.apply_removal(plan, execute_step)
+            execution = self._planner.apply_removal(
+                plan, execute_step, record=self._evidence.record
+            )
         except PlanExecutionError as error:
             raise ApplicationError(
                 "removal_interrupted",
@@ -370,9 +370,7 @@ class SetupOperationPort:
             },
             "preflight": _plain(plan.preflight),
             "disk": {
-                "required_bytes": (
-                    0 if plan.disk.already_installed else plan.disk.minimum_bytes
-                ),
+                "required_bytes": plan.disk.required_bytes,
                 "description": plan.disk.description,
             },
             "steps": [_plain(step) for step in preview.steps],
@@ -452,6 +450,7 @@ class SetupOperationPort:
         if step.id == "service.start":
             return self._start_service(selection.service_name)
         if step.id == "verify.request":
+            review.require_gateway()
             result = self._verifier.execute("verify.request", step.inputs)
             if result.get("ok") is not True or result.get("text") != "mlxctl ready":
                 raise RuntimeError(
@@ -461,17 +460,29 @@ class SetupOperationPort:
         raise RuntimeError(f"unsupported setup step: {step.id}")
 
     def _start_service(self, service: str) -> Mapping[str, object]:
-        # The Supervisor replaces a run whose configuration changed, so this can
-        # find one that is still starting. It fails that run if it takes too long.
+        # The Supervisor itself replaces a run whose configuration changed, so this
+        # can find the earlier run, or a replacement that is still starting. It
+        # fails a replacement that takes too long.
         for _ in range(_START_CHECKS):
             result = self._supervisor.execute("service.start", {"resource": service})
             run = result.get("run")
             state = run.get("state") if isinstance(run, Mapping) else None
-            if state == "ready":
+            matches = result.get("matches_configuration")
+            if state == "ready" and matches is True:
                 return result
-            if state != "starting":
+            if state not in {"ready", "starting"} or matches is None:
                 break
             self._sleep(_START_CHECK_SECONDS)
+        if state == "ready":
+            raise RuntimeError(
+                f"Inference Service {service!r} still runs with an earlier "
+                "configuration, which the Supervisor replaces only while it has no "
+                "active requests"
+                if matches is False
+                else f"Inference Service {service!r} was already running when the "
+                "Supervisor started, so which configuration it runs with is unknown; "
+                f"run `mlxctl service restart {service}` first"
+            )
         error = run.get("error") if isinstance(run, Mapping) else None
         raise RuntimeError(
             f"Inference Service {service!r} did not start; its run is "
@@ -771,8 +782,11 @@ def _setup_failure(
 ) -> ApplicationError:
     cause = error.__cause__
     code = cause.code if isinstance(cause, ApplicationError) else ""
-    if code == "plan_changed":
-        return ApplicationError(code, str(cause), next_actions=("mlxctl setup",))
+    if isinstance(cause, ApplicationError) and code in {
+        "plan_changed",
+        "gateway_differs",
+    }:
+        return cause
     if code == "runtime_unusable":
         version = selection.runtime_version
         custom = f"{selection.runtime_name}-{version}-custom"
@@ -894,30 +908,6 @@ def _optional_int(value: object) -> int | None:
         raise ApplicationError(
             "invalid_parameter", "context_window must be a positive integer"
         )
-    return value
-
-
-@overload
-def _plain(value: DataclassInstance | Mapping[str, object]) -> dict[str, object]: ...
-
-
-@overload
-def _plain(value: object) -> object: ...
-
-
-def _plain(value: object) -> object:
-    if is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: _plain(getattr(value, field.name)) for field in fields(value)
-        }
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list, set, frozenset)):
-        return [_plain(item) for item in value]
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, Path):
-        return str(value)
     return value
 
 

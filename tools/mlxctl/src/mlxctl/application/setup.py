@@ -24,6 +24,16 @@ from mlxctl.domain.resources import ActivationPolicy, ResourceName
 # Bump whenever setup must recycle mlxd to load a changed control/schema contract.
 SUPERVISOR_SETUP_PROTOCOL = 3
 
+# What these steps establish can end at any time without a record of it, so every
+# setup runs them. Starting a service that runs already changes nothing.
+_ALWAYS_RUN = frozenset({"service.start", "verify.request"})
+
+# The setup step whose result each removal step undoes.
+_UNDONE_BY = {
+    "client.remove": "client.configure",
+    "supervisor.unregister": "supervisor.activate",
+}
+
 
 class StepState(StrEnum):
     READY = "ready"
@@ -260,25 +270,37 @@ InstalledProvider = Callable[[ExactSetupSelection], InstalledArtifacts]
 
 @dataclass(frozen=True, slots=True)
 class DiskRequirement:
-    """The free disk a selection needs; None when its model's need is unknown."""
+    """The free disk a selection needs; None when its model's need is unknown.
+
+    The minimum is for the model, so an installed model ends it.
+    """
 
     minimum_bytes: int | None
-    already_installed: bool = False
+    installed: InstalledArtifacts = field(default_factory=InstalledArtifacts)
+
+    @property
+    def required_bytes(self) -> int | None:
+        """Return what must be free now, or None when that is not checked."""
+
+        if self.installed.model:
+            return 0 if self.installed.runtime else None
+        return self.minimum_bytes
 
     @property
     def description(self) -> str:
-        if self.already_installed:
+        if self.installed.model and self.installed.runtime:
             return "No more disk is needed: the runtime and model are installed."
+        if self.installed.model:
+            return (
+                "Not checked: the model is installed, and mlxctl does not know how "
+                "much disk the runtime needs."
+            )
         if self.minimum_bytes is None:
             return "Not checked: mlxctl does not know how much disk this model needs."
         return f"At least {_gib(self.minimum_bytes)} of free disk is required."
 
     def satisfied_by(self, free_bytes: int) -> bool:
-        return (
-            self.already_installed
-            or self.minimum_bytes is None
-            or free_bytes >= self.minimum_bytes
-        )
+        return free_bytes >= (self.required_bytes or 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +336,12 @@ class SetupEvidence:
     def complete(cls, step: PlanStep, detail: str = "") -> SetupEvidence:
         return cls(step.id, step.fingerprint, StepState.COMPLETE, detail)
 
+    @classmethod
+    def due(cls, step_id: str) -> SetupEvidence:
+        """Record that whatever a step did before no longer counts."""
+
+        return cls(step_id, "", StepState.READY)
+
 
 def counted_evidence(
     evidence: Sequence[SetupEvidence], step_id: str, fingerprint: str
@@ -322,8 +350,13 @@ def counted_evidence(
 
     This is the only rule for it. A step replaces what its own earlier runs did,
     so only its most recent record counts, and only if its inputs still match. An
-    older match would describe something that a later run has since replaced.
+    older match would describe something that a later run has since replaced. A run
+    records that the step is due before it changes anything, so a run that fails
+    partway ends the older match too, and so does removing what the step did.
     """
+
+    if step_id in _ALWAYS_RUN:
+        return None
 
     latest = next(
         (item for item in reversed(evidence) if item.step_id == step_id), None
@@ -661,7 +694,10 @@ class SetupPlanner:
                 continue
             if step.state is StepState.BLOCKED:
                 raise PlanExecutionError(step.id, step.reason)
+            recorded = None if step.id in _ALWAYS_RUN else record
             try:
+                if recorded is not None:
+                    recorded(SetupEvidence.due(step.id))
                 result = execute(step)
             except Exception as error:
                 raise PlanExecutionError(step.id, str(error)) from error
@@ -674,8 +710,8 @@ class SetupPlanner:
                     step.id, "executor returned invalid completion evidence"
                 )
             completed[step.id] = result
-            if record is not None:
-                record(result)
+            if recorded is not None:
+                recorded(result)
         return PlanExecutionResult(
             tuple(completed[step.id] for step in plan.steps), complete=True
         )
@@ -737,8 +773,19 @@ class SetupPlanner:
         )
 
     def apply_removal(
-        self, plan: RemovalPlan, execute: StepExecutor
+        self,
+        plan: RemovalPlan,
+        execute: StepExecutor,
+        *,
+        record: EvidenceRecorder,
     ) -> PlanExecutionResult:
+        """Run every removal step, and make the setup steps it undoes due again."""
+
+        def undo(step: PlanStep) -> SetupEvidence:
+            if step.id in _UNDONE_BY:
+                record(SetupEvidence.due(_UNDONE_BY[step.id]))
+            return execute(step)
+
         synthetic = SetupPlan(
             profile_name="removal",
             selection=self._profiles[0].selection,
@@ -748,7 +795,7 @@ class SetupPlanner:
             editable=False,
             confirmation_required=True,
         )
-        return self.apply(synthetic, execute)
+        return self.apply(synthetic, undo)
 
     def _recommend(
         self, preflight: SetupPreflight, installed: InstalledProvider | None
@@ -786,10 +833,7 @@ class SetupPlanner:
             if (profile.selection.model_repository, profile.selection.model_revision)
             == (selection.model_repository, selection.model_revision)
         ]
-        return DiskRequirement(
-            max(known, default=None),
-            already_installed=installed.runtime and installed.model,
-        )
+        return DiskRequirement(max(known, default=None), installed)
 
     @staticmethod
     def _validate_machine(preflight: SetupPreflight) -> None:
@@ -851,6 +895,8 @@ class SetupPlanner:
                 {
                     "reason": "install runtimes, models, and start the selected service",
                     "setup_protocol": SUPERVISOR_SETUP_PROTOCOL,
+                    # The Gateway takes its endpoint when the Supervisor starts.
+                    "endpoint": selection.gateway_endpoint,
                 },
                 False,
             ),

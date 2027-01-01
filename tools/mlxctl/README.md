@@ -74,9 +74,9 @@ value before and after. If your configuration or trust grants change while setup
 runs, setup stops, says what changed, and keeps what it has installed.
 
 The built-in recommendation currently targets Macs with at least
-48 GiB of unified memory. It needs 24 GiB of free disk until its model is
-installed. For a model without a known minimum, the plan says that free disk is
-not checked. Setup installs the tested OptiQ runtime, pins
+48 GiB of unified memory, and 24 GiB of free disk until its model is installed.
+After that, and for a model without a known minimum, setup does not check free
+disk, and the plan says so. Setup installs the tested OptiQ runtime, pins
 `mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit` to an exact revision, uses the
 model's `kv_config.json`, enables MTP, creates the `qwen36-optiq` service and
 route, starts it, and verifies a request.
@@ -355,7 +355,9 @@ use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 ### Guided setup that stopped
 
 Run the same `mlxctl setup` command again. Its plan shows the steps that are
-left, and it does not repeat a finished download.
+left, and it does not repeat a finished download. Every run starts the service
+if it is not running and sends a request through the Gateway before it reports
+that setup is complete.
 
 Earlier versions of mlxctl could not finish guided setup for a new user. They
 stopped with `The mutation plan changed or was not reviewed`, and every rerun

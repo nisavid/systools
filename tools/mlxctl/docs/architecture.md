@@ -166,9 +166,16 @@ The setup plan also holds every desired-state setting and trust grant that setup
 writes, before and after. Setup runs its configuration steps through the same
 operations as the CLI, each confirmed with the fingerprint of the state under
 review. Before each step it compares desired state and trust grants with what
-the last step left, and it stops on any other change. A step counts as finished
-only while its inputs are the ones in the plan. Product removal keeps no such
-record: it plans from what is registered, running, and configured.
+the last step left, and it stops on any other change. It compares them once more
+before it reports that setup is complete.
+
+A step counts as finished only if its latest run finished with the inputs in the
+plan. Each run marks its step as due before it changes anything, and product
+removal does the same for the steps it undoes. Starting the service and sending
+the verification request never count as finished, so every setup does both. Setup
+accepts only a run that has the service's current configuration, which the
+Supervisor reports when it is asked to start a service that already runs. Product
+removal itself plans from what is registered, running, and configured.
 
 Per-service admission is bounded and returns a stable retryable
 response at the concurrency limit.

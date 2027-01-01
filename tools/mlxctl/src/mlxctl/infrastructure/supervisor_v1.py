@@ -80,6 +80,9 @@ class ServiceTransition:
     operation_id: str
     run: ServiceRunStatus
     supervisor_started: bool = False
+    # Whether the run has the service's current configuration; None if unknown,
+    # which a run that the Supervisor recovered can be.
+    matches_configuration: bool | None = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +360,11 @@ class Supervisor:
                 ServiceRunState.READY,
                 ServiceRunState.UNHEALTHY,
             }:
-                return ServiceTransition("none", current.status)
+                return ServiceTransition(
+                    "none",
+                    current.status,
+                    matches_configuration=self._matches_locked(current, service),
+                )
             if self._memory_pressure.current() is PressureLevel.CRITICAL:
                 operation_id = self._begin_operation_locked("service.start", name)
                 rejected = ServiceRunStatus(
@@ -650,20 +657,10 @@ class Supervisor:
                         )
                         self._gateway.set_route(route, "stopped", None)
                     else:
-                        launch_changed = False
-                        if (
-                            run.launch is not None
-                            and run.status.upstream_port is not None
-                        ):
-                            try:
-                                current_launch = self._runtime_supply.prepare_launch(
-                                    service,
-                                    "127.0.0.1",
-                                    run.status.upstream_port,
-                                )
-                            except (CapabilityValidationError, ValueError):
-                                current_launch = run.launch
-                            launch_changed = current_launch != run.launch
+                        current_launch = self._current_launch_locked(run, service)
+                        launch_changed = (
+                            current_launch is not None and current_launch != run.launch
+                        )
                         if (
                             run.service != service or launch_changed
                         ) and not self._gateway.is_busy(
@@ -697,6 +694,27 @@ class Supervisor:
             tuple(restarted),
             pressure.stopped_services,
         )
+
+    def _current_launch_locked(
+        self, run: _Run, service: InferenceService
+    ) -> PreparedLaunch | None:
+        """Prepare how a run would be launched now, or None if that is unknown."""
+
+        if run.launch is None or run.status.upstream_port is None:
+            return None
+        try:
+            return self._runtime_supply.prepare_launch(
+                service, "127.0.0.1", run.status.upstream_port
+            )
+        except (CapabilityValidationError, ValueError):
+            return None
+
+    def _matches_locked(self, run: _Run, service: InferenceService) -> bool | None:
+        if run.service != service:
+            return False
+        if run.launch is None:
+            return None
+        return self._current_launch_locked(run, service) == run.launch
 
     def list_routes(self) -> tuple[GatewayRoute, ...]:
         """Return Gateway routes without starting stopped services."""

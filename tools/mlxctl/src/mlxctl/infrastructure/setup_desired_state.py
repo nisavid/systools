@@ -187,6 +187,12 @@ class SetupDesiredState:
                 )
             runtime_id = bundle.bundle_id
         registered = _table(document, "runtimes").get(runtime_id)
+        if isinstance(registered, Mapping) and set(
+            registered.get("capabilities", ())
+        ) != set(self._runtime_catalogue.definition(selection.runtime_name).options):
+            # Registered by an mlxctl version that knew other launch options, or
+            # without some of them, so checking it can change what is recorded.
+            registered = {**registered, "capabilities": [_PROBED]}
         root = self._runtime_root / runtime_id
         return _Targets(
             runtime_id=runtime_id,
@@ -240,7 +246,7 @@ class SetupStateReview:
         self._history = history
         self._client_table = client_table
         self._journal_length = 0
-        self._stop: ApplicationError | None = None
+        self._stop: str | None = None
         self.accepted_risks = self._reviewed_risks()
         self.identity: Mapping[str, object] = {
             "config_revision": observed.revision,
@@ -252,14 +258,14 @@ class SetupStateReview:
     def runtime_id(self) -> str:
         return self._targets.runtime_id
 
-    def guard(self) -> None:
+    def guard(self, *, finished: bool = False) -> None:
         """Stop setup unless everything is as the last step left it."""
 
         if self._stop is not None:
-            raise self._stop
+            raise _changed(self._stop, finished=finished)
         actual = self._read()
         if (actual.revision, actual.trust) != (self._seen.revision, self._seen.trust):
-            raise _changed(_differences(self._seen, actual))
+            raise _changed(_named(_differences(self._seen, actual)), finished=finished)
         self._journal_length = len(self._history())
 
     def confirm(
@@ -301,16 +307,37 @@ class SetupStateReview:
         if step_id == "model.trust":
             own.append(("trust", str(self._grant()["id"])))
         if any(path[: len(unit)] == unit for path in differences for unit in own):
-            raise _changed(differences)
+            raise _changed(_named(differences))
         if differences or not self._is_only_writer(expected.document, values, actual):
-            self._stop = _changed(differences)
+            self._stop = _named(differences)
         self._seen = actual
 
     def _read(self) -> _Observed:
         try:
             return self._observe()
         except ValueError as error:
-            raise _changed([], f"config.toml is no longer valid ({error})") from error
+            raise _changed(f"config.toml is no longer valid ({error})") from error
+
+    def require_gateway(self) -> None:
+        """Refuse to check a Gateway other than the one that is configured."""
+
+        wanted = gateway_parameters(self._selection)
+        gateway = validate_config(_valid(self._seen.document)).gateway
+        if {"host": gateway.host, "port": gateway.port} == wanted:
+            return
+        host, port = wanted["host"], wanted["port"]
+        raise ApplicationError(
+            "gateway_differs",
+            f"Setup did not finish: config.toml sets the Gateway to {gateway.host} "
+            f"port {gateway.port}, but this setup uses {host} port {port}. Change it "
+            "back with the commands below, one at a time, or run setup with the "
+            "endpoint that you want.",
+            next_actions=(
+                "mlxctl supervisor stop",
+                f"mlxctl gateway configure --host {host} --port {port}",
+                "mlxctl setup",
+            ),
+        )
 
     def _is_only_writer(
         self,
@@ -390,8 +417,10 @@ class SetupStateReview:
         if step_id == "runtime.install":
             record = dict(targets.runtime_record)
             if result is not None:
-                record["launcher"] = plain(result.get("launcher"))
-                record["capabilities"] = plain(result.get("capabilities"))
+                # Anything but what the plan shows as probed has to stay the same.
+                for key in ("launcher", "capabilities"):
+                    if _PROBED in str(record[key]):
+                        record[key] = plain(result.get(key))
             return [(("runtimes", targets.runtime_id), record)]
         if step_id == "model.install":
             return [
@@ -463,24 +492,31 @@ class SetupStateReview:
         return wanted
 
 
-def _changed(differences: Sequence[Setting], what: str | None = None):
-    if what is None:
-        names = [
-            f"the trust grant {path[1]}" if path[0] == "trust" else ".".join(path)
-            for path in differences
-        ]
-        if len(names) > 5:
-            names = [*names[:5], f"{len(names) - 5} more"]
-        what = (
-            f"these settings changed: {', '.join(names)}"
-            if names
-            else "config.toml was edited without changing a setting"
-        )
+def _named(differences: Sequence[Setting]) -> str:
+    names = [
+        f"the trust grant {path[1]}" if path[0] == "trust" else ".".join(path)
+        for path in differences
+    ]
+    if len(names) > 5:
+        names = [*names[:5], f"{len(names) - 5} more"]
+    return (
+        f"these settings changed: {', '.join(names)}"
+        if names
+        else "config.toml was edited without changing a setting"
+    )
+
+
+def _changed(what: str, *, finished: bool = False) -> ApplicationError:
     return ApplicationError(
         "plan_changed",
-        f"Setup stopped because its plan no longer applies: {what}. Everything that "
-        "is already installed is kept. Run setup again to review a new plan; it will "
-        "not download that again.",
+        (
+            "Setup ran every step, but its last check may not hold for what is "
+            "configured now"
+            if finished
+            else "Setup stopped because its plan no longer applies"
+        )
+        + f": {what}. Everything that is already installed is kept. Run setup again "
+        "to review a new plan; it will not download that again.",
         next_actions=("mlxctl setup",),
     )
 

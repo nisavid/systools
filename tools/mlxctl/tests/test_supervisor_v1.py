@@ -499,6 +499,8 @@ class TestSupervisor:
 
         assert recovered.run_id == "run-old"
         assert self.processes.attached == [1234]
+        found = self.supervisor.start_service("coding")
+        assert (found.run.run_id, found.matches_configuration) == ("run-old", None)
 
         self.processes.attached.clear()
         self.probe.identities[1234] = ProcessIdentity(1234, "reused-pid")
@@ -506,6 +508,19 @@ class TestSupervisor:
         other.start()
         assert self.processes.attached == []
         assert process.running
+
+    def test_start_says_whether_the_live_run_has_the_current_configuration(self):
+        first = self.supervisor.start_service("coding")
+        same = self.supervisor.start_service("coding")
+        self.desired.items["coding"] = _service("coding", pinned=True)
+        changed = self.supervisor.start_service("coding")
+
+        assert [item.matches_configuration for item in (first, same, changed)] == [
+            True,
+            True,
+            False,
+        ]
+        assert changed.run == same.run == first.run
 
     def test_critical_pressure_stops_lru_idle_unpinned_but_never_pinned_or_busy(self):
         self.desired.items["pinned"] = _service("pinned", pinned=True)
