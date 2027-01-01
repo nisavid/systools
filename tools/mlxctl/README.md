@@ -246,6 +246,7 @@ error. Set a draft model in the service's launch options instead. Adapters depen
 on the runtime:
 
 - **mlx-lm 0.31.3** does not apply an adapter set in the launch options.
+- **mlx-vlm 0.6.4** applies an adapter set in the launch options.
 - **OptiQ** applies an adapter set in the launch options when there is exactly
   one. With two or more, a request through the Gateway cannot pick one.
 
