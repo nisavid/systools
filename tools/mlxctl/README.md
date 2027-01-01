@@ -238,7 +238,11 @@ mlxctl service create assistant \
 Run several services by giving each a different service name and route. Their
 runtime processes receive private dynamic upstream ports; clients continue to
 use the one Gateway port and select a route through the request's `model`
-field.
+field. Responses name the service in `model` too.
+
+A request never changes what a server has loaded. The Gateway answers a request
+that sets `adapters`, `adapter`, `adapter_path`, or `draft_model` with a 400
+error. Set an adapter or draft model in the service's launch options instead.
 
 ```sh
 mlxctl service start assistant
@@ -392,6 +396,28 @@ the tested runtime; move any that should use the custom one with `mlxctl runtime
 `mlxctl service edit NAME --runtime optiq-VERSION-custom`.
 
 Then run `mlxctl service start NAME`.
+
+### Requests that fail while the service is ready
+
+mlxctl versions before this fix sent the service's name to the runtime server as
+the model. `mlx_lm` and `mlx_vlm` services then answer requests with an error,
+and so do OptiQ services that set `allow_model_switch` or `models_dir`.
+
+Stop the running Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop` asks you to confirm, so run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl service start NAME
+```
+
+Start each service you use. Your services, their settings, and your client
+configuration stay as they are.
+
+If a request reports `launched_model_unknown`, its Service Run was started by an
+older mlxctl. Run `mlxctl service stop NAME`, then `mlxctl service start NAME`.
 
 ## Understand the resource model
 
