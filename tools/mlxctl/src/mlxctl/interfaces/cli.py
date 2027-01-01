@@ -341,6 +341,11 @@ def _invoke(
         "ready",
     }:
         raise typer.Exit(1)
+    if operation == "service.start":
+        transition = result.value.get("resource")
+        run = transition.get("run") if isinstance(transition, Mapping) else None
+        if isinstance(run, Mapping) and run.get("state") in {"rejected", "failed"}:
+            raise typer.Exit(1)
 
 
 def _render_error(error: ApplicationError, *, json_output: bool) -> None:

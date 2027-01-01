@@ -183,7 +183,8 @@ notifications. It calls the same application operations as the CLI.
 Observation commands exit zero when the observation itself succeeds, even when
 the reported resource is stopped or degraded. `mlxctl check` and
 `mlxctl service check` additionally exit nonzero when their health policy
-fails. Invalid invocation and failed observation also exit nonzero.
+fails. `mlxctl service start` exits nonzero when the Service Run is rejected or
+fails to start. Invalid invocation and failed observation also exit nonzero.
 
 ## Verification seams
 
