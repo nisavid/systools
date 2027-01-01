@@ -438,6 +438,16 @@ def changes(preview: Mapping[str, object]) -> dict[str, dict]:
 ALWAYS = ["service.start", "verify.request"]
 
 
+@pytest.fixture
+def steady_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the removal size estimate still in tests that are not about it.
+
+    The plan fingerprint includes the estimate, so a log that grows between the
+    preview and the confirmation makes the removal plan stale (#90).
+    """
+    monkeypatch.setattr(production_host, "tree_size", lambda root: 0)
+
+
 def test_new_user_gets_a_working_service_and_a_rerun_changes_nothing(mac: Mac) -> None:
     preview = mac.preview()
     assert ready(preview) == STEPS
@@ -742,6 +752,7 @@ def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
     assert process.poll() is not None
 
 
+@pytest.mark.usefixtures("steady_size")
 def test_removal_works_without_the_model_cache(mac: Mac) -> None:
     mac.setup()
     shutil.rmtree(mac.home / "hub")
@@ -1044,6 +1055,7 @@ REMOVAL = [
 ]
 
 
+@pytest.mark.usefixtures("steady_size")
 @pytest.mark.parametrize(
     ("step", "due"),
     [
@@ -1074,6 +1086,7 @@ def test_setup_restores_what_an_interrupted_removal_undid(
     assert codex.read_text() == configured
 
 
+@pytest.mark.usefixtures("steady_size")
 @pytest.mark.parametrize("folder", ["state_dir", "data_dir"])
 def test_setup_restores_what_a_partial_deletion_removed(
     mac: Mac, monkeypatch: pytest.MonkeyPatch, folder: str
@@ -1106,7 +1119,7 @@ def test_setup_restores_what_a_partial_deletion_removed(
 
 
 @pytest.fixture
-def interrupted_removal(mac: Mac) -> Mac:
+def interrupted_removal(mac: Mac, steady_size: None) -> Mac:
     mac.setup()
     mac.fail = "client.remove"
     removal = mac.preview("remove")
