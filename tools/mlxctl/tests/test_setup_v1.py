@@ -343,13 +343,89 @@ class TestSetupV1:
         result = self.planner.apply(
             resumed,
             lambda step: executed.append(step.id) or SetupEvidence.complete(step),
-            evidence=(evidence,),
         )
 
         assert "model.install" not in executed
         assert executed[-1] == "verify.request"
         assert result.evidence[-1].step_id == "verify.request"
         assert result.complete
+
+    def test_returning_to_earlier_choices_runs_exactly_the_steps_shown_ready(
+        self,
+    ) -> None:
+        facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)
+        first = SetupRequest(selection=self.workstation.selection)
+        second = SetupRequest(
+            selection=replace(
+                self.workstation.selection,
+                service_options={"kv_config": "kv_config.json", "mtp": False},
+            )
+        )
+        saved: list[SetupEvidence] = []
+        runs: list[tuple[list[str], list[str]]] = []
+
+        for request in (first, second, first, first):
+            plan = self.planner.plan(facts, request, evidence=saved)
+            shown = [item.id for item in plan.steps if item.state is StepState.READY]
+            executed: list[str] = []
+            result = self.planner.apply(
+                plan,
+                lambda step, executed=executed: (
+                    executed.append(step.id) or SetupEvidence.complete(step)
+                ),
+                record=saved.append,
+            )
+            assert [item.step_id for item in result.evidence] == [
+                step.id for step in plan.steps
+            ]
+            runs.append((shown, executed))
+
+        changed = ["service.configure", "service.start"]
+        assert [executed for _shown, executed in runs[1:]] == [changed, changed, []]
+        assert all(shown == executed for shown, executed in runs)
+
+    def test_removal_resumes_after_the_steps_it_shows_as_complete(self) -> None:
+        inventory = RemovalInventory(running_services=("coding",), registered=True)
+        first = self.planner.plan_removal(inventory)
+        drained = SetupEvidence.complete(first.steps[0])
+
+        resumed = self.planner.plan_removal(inventory, evidence=(drained,))
+        executed: list[str] = []
+        self.planner.apply_removal(
+            resumed,
+            lambda step: executed.append(step.id) or SetupEvidence.complete(step),
+        )
+
+        assert [step.state for step in resumed.steps] == [
+            StepState.COMPLETE,
+            StepState.READY,
+            StepState.READY,
+        ]
+        assert executed == ["service.stop", "supervisor.unregister"]
+
+    def test_old_removal_records_do_not_skip_a_step_shown_as_due(self) -> None:
+        """Remove A, then B, then A again: A's old records do not count."""
+
+        saved: list[SetupEvidence] = []
+        runs: list[list[str]] = []
+
+        for service in ("coding", "chat", "coding"):
+            plan = self.planner.plan_removal(
+                RemovalInventory(running_services=(service,)), evidence=saved
+            )
+            due = [step.id for step in plan.steps if step.state is StepState.READY]
+            executed: list[str] = []
+            self.planner.apply_removal(
+                plan,
+                lambda step, executed=executed: (
+                    executed.append(step.id) or SetupEvidence.complete(step)
+                ),
+                record=saved.append,
+            )
+            assert executed == due
+            runs.append(executed)
+
+        assert runs == [["service.drain", "service.stop"]] * 3
 
     def test_changed_supervisor_protocol_invalidates_old_activation_evidence(
         self,

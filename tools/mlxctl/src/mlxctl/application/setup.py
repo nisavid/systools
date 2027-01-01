@@ -281,6 +281,28 @@ class SetupEvidence:
         return cls(step.id, step.fingerprint, StepState.COMPLETE, detail)
 
 
+def counted_evidence(
+    evidence: Sequence[SetupEvidence], step_id: str, fingerprint: str
+) -> SetupEvidence | None:
+    """Return the saved evidence that completes a step, if there is any.
+
+    This is the only rule for it. A step replaces what its own earlier runs did,
+    so only its most recent record counts, and only if its inputs still match. An
+    older match would describe something that a later run has since replaced.
+    """
+
+    latest = next(
+        (item for item in reversed(evidence) if item.step_id == step_id), None
+    )
+    if (
+        latest is None
+        or latest.state is not StepState.COMPLETE
+        or latest.fingerprint != fingerprint
+    ):
+        return None
+    return latest
+
+
 @dataclass(frozen=True, slots=True)
 class SetupPlan:
     profile_name: str
@@ -291,6 +313,8 @@ class SetupPlan:
     editable: bool
     confirmation_required: bool
     capacity_profile: CapacityProfile | None = None
+    # What completed each step that the plan shows as complete, by step ID.
+    evidence: Mapping[str, SetupEvidence] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +395,7 @@ class RemovalPlan:
     retained_paths: tuple[str, ...]
     retained_bytes_estimate: int
     retained_settings: tuple[str, ...]
+    evidence: Mapping[str, SetupEvidence] = field(default_factory=dict)
 
 
 StepExecutor = Callable[[PlanStep], SetupEvidence]
@@ -450,18 +475,15 @@ class SetupPlanner:
             if not request.confirmed:
                 raise ValueError("noninteractive setup must be explicitly confirmed")
 
-        evidence_by_step = {item.step_id: item for item in evidence}
+        counted: dict[str, SetupEvidence] = {}
         specifications = self._setup_specs(preflight, selection)
         steps: list[PlanStep] = []
         dependency_blocked = False
         for step_id, title, inputs, network_required in specifications:
             fingerprint = _fingerprint(step_id, inputs)
-            prior = evidence_by_step.get(step_id)
-            if (
-                prior is not None
-                and prior.state is StepState.COMPLETE
-                and prior.fingerprint == fingerprint
-            ):
+            prior = counted_evidence(evidence, step_id, fingerprint)
+            if prior is not None:
+                counted[step_id] = prior
                 state = StepState.COMPLETE
                 reason = "Matching completion evidence is present."
             elif dependency_blocked:
@@ -489,6 +511,7 @@ class SetupPlanner:
             editable=not request.noninteractive,
             confirmation_required=not request.confirmed,
             capacity_profile=capacity,
+            evidence=counted,
         )
 
     def preview(self, plan: SetupPlan) -> SetupPreview:
@@ -563,43 +586,38 @@ class SetupPlanner:
         plan: SetupPlan,
         execute: StepExecutor,
         *,
-        evidence: Sequence[SetupEvidence] = (),
         record: EvidenceRecorder | None = None,
     ) -> PlanExecutionResult:
-        known = {(item.step_id, item.fingerprint): item for item in evidence}
-        ordered = list(evidence)
+        """Run every step that the plan does not show as complete, and no other."""
+
+        completed = dict(plan.evidence)
         for step in plan.steps:
-            prior = known.get((step.id, step.fingerprint))
-            if step.state is StepState.COMPLETE and prior is None:
-                prior = SetupEvidence.complete(step)
-                known[(step.id, step.fingerprint)] = prior
-                ordered.append(prior)
-            if prior is not None and prior.state is StepState.COMPLETE:
+            if step.state is StepState.COMPLETE:
                 continue
             if step.state is StepState.BLOCKED:
                 raise PlanExecutionError(step.id, step.reason)
             try:
-                completed = execute(step)
+                result = execute(step)
             except Exception as error:
                 raise PlanExecutionError(step.id, str(error)) from error
             if (
-                completed.step_id != step.id
-                or completed.fingerprint != step.fingerprint
-                or completed.state is not StepState.COMPLETE
+                result.step_id != step.id
+                or result.fingerprint != step.fingerprint
+                or result.state is not StepState.COMPLETE
             ):
                 raise PlanExecutionError(
                     step.id, "executor returned invalid completion evidence"
                 )
-            known[(step.id, step.fingerprint)] = completed
-            ordered.append(completed)
+            completed[step.id] = result
             if record is not None:
-                record(completed)
+                record(result)
         return PlanExecutionResult(
-            tuple(ordered),
-            all(step.state is not StepState.BLOCKED for step in plan.steps),
+            tuple(completed[step.id] for step in plan.steps), complete=True
         )
 
-    def plan_removal(self, inventory: RemovalInventory) -> RemovalPlan:
+    def plan_removal(
+        self, inventory: RemovalInventory, *, evidence: Sequence[SetupEvidence] = ()
+    ) -> RemovalPlan:
         specs: list[tuple[str, str, Mapping[str, object]]] = []
         if inventory.running_services:
             specs.extend(
@@ -634,19 +652,23 @@ class SetupPlanner:
                     {"paths": inventory.product_owned_paths},
                 )
             )
-        steps = tuple(
-            PlanStep(
-                step_id, title, inputs, _fingerprint(step_id, inputs), StepState.READY
-            )
-            for step_id, title, inputs in specs
-        )
+        steps: list[PlanStep] = []
+        counted: dict[str, SetupEvidence] = {}
+        for step_id, title, inputs in specs:
+            fingerprint = _fingerprint(step_id, inputs)
+            prior = counted_evidence(evidence, step_id, fingerprint)
+            if prior is not None:
+                counted[step_id] = prior
+            state = StepState.READY if prior is None else StepState.COMPLETE
+            steps.append(PlanStep(step_id, title, inputs, fingerprint, state))
         return RemovalPlan(
-            steps=steps,
+            steps=tuple(steps),
             references=inventory.references,
             freed_bytes_estimate=inventory.product_owned_bytes,
             retained_paths=inventory.shared_cache_paths,
             retained_bytes_estimate=inventory.shared_cache_bytes,
             retained_settings=inventory.unrelated_settings,
+            evidence=counted,
         )
 
     def apply_removal(
@@ -654,7 +676,6 @@ class SetupPlanner:
         plan: RemovalPlan,
         execute: StepExecutor,
         *,
-        evidence: Sequence[SetupEvidence] = (),
         record: EvidenceRecorder | None = None,
     ) -> PlanExecutionResult:
         synthetic = SetupPlan(
@@ -665,8 +686,9 @@ class SetupPlanner:
             offline=False,
             editable=False,
             confirmation_required=True,
+            evidence=plan.evidence,
         )
-        return self.apply(synthetic, execute, evidence=evidence, record=record)
+        return self.apply(synthetic, execute, record=record)
 
     def _recommend(self, memory_bytes: int, disk_free_bytes: int) -> RecommendedProfile:
         eligible = [

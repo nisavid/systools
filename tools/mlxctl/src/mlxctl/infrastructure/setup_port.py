@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Protocol, cast, overload
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -69,7 +70,8 @@ class OperationalSetupEvidenceStore:
         return tuple(
             SetupEvidence(
                 step_id=str(item["id"]),
-                fingerprint=str(item["version"]),
+                # Older versions kept only one record for each fingerprint.
+                fingerprint=str(item.get("fingerprint", item["version"])),
                 state=StepState(str(item["state"])),
                 detail=str(item.get("detail", "")),
             )
@@ -77,11 +79,14 @@ class OperationalSetupEvidenceStore:
         )
 
     def record(self, scope: str, evidence: SetupEvidence) -> Mapping[str, object]:
+        # Snapshots are immutable, and the order they were added in says which is
+        # the latest, so a step that runs again needs a version of its own.
         return self._state.put_snapshot(
             {
                 "kind": _evidence_kind(scope),
                 "id": evidence.step_id,
-                "version": evidence.fingerprint,
+                "version": f"{evidence.fingerprint}#{uuid4().hex}",
+                "fingerprint": evidence.fingerprint,
                 "state": evidence.state.value,
                 "detail": evidence.detail,
             }
@@ -149,8 +154,7 @@ class SetupOperationPort:
                 next_actions=("connect this Mac and retry", "mlxctl setup --help"),
             )
 
-        prior = tuple(self._evidence.load("setup"))
-        material = _restore_material(prior)
+        material = _restore_material(plan.evidence.values())
         results: dict[str, object] = {}
 
         def execute_step(step: PlanStep) -> SetupEvidence:
@@ -166,7 +170,6 @@ class SetupOperationPort:
             execution = self._planner.apply(
                 plan,
                 execute_step,
-                evidence=prior,
                 record=lambda item: self._evidence.record("setup", item),
             )
         except PlanExecutionError as error:
@@ -187,19 +190,16 @@ class SetupOperationPort:
         }
 
     def preview_removal(self) -> Mapping[str, object]:
-        return self._removal_preview(
-            self._planner.plan_removal(self._removal_inventory())
-        )
+        return self._removal_preview(self._removal_plan())
 
     def remove(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
-        plan = self._planner.plan_removal(self._removal_inventory())
+        plan = self._removal_plan()
         preview = self._removal_preview(plan)
         if parameters.get("confirmed") is not True or not parameters.get(
             "plan_fingerprint"
         ):
             return preview
         self._assert_plan_identity(parameters, preview)
-        prior = tuple(self._evidence.load("removal"))
         results: dict[str, object] = {}
 
         def execute_step(step: PlanStep) -> SetupEvidence:
@@ -211,7 +211,6 @@ class SetupOperationPort:
             execution = self._planner.apply_removal(
                 plan,
                 execute_step,
-                evidence=prior,
                 record=self._record_removal_evidence,
             )
         except PlanExecutionError as error:
@@ -433,6 +432,11 @@ class SetupOperationPort:
                 )
             return result
         raise RuntimeError(f"unsupported setup step: {step.id}")
+
+    def _removal_plan(self) -> RemovalPlan:
+        return self._planner.plan_removal(
+            self._removal_inventory(), evidence=tuple(self._evidence.load("removal"))
+        )
 
     def _removal_preview(self, plan: RemovalPlan) -> Mapping[str, object]:
         identity = _plan_identity(
@@ -702,7 +706,7 @@ def _material_result(
     return result
 
 
-def _restore_material(evidence: Sequence[SetupEvidence]) -> dict[str, object]:
+def _restore_material(evidence: Iterable[SetupEvidence]) -> dict[str, object]:
     restored: dict[str, object] = {}
     for item in evidence:
         if item.state is not StepState.COMPLETE or not item.detail:
@@ -730,7 +734,10 @@ def _content_free_result(
 
 def _plan_identity(steps: Sequence[PlanStep], extra: Mapping[str, object]) -> str:
     payload = {
-        "steps": [{"id": step.id, "fingerprint": step.fingerprint} for step in steps],
+        "steps": [
+            {"id": step.id, "fingerprint": step.fingerprint, "state": step.state}
+            for step in steps
+        ],
         **dict(extra),
     }
     return hashlib.sha256(_json(payload).encode()).hexdigest()

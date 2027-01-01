@@ -1,5 +1,7 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import cast
 
 import pytest
 
@@ -16,6 +18,7 @@ from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
     SetupOperationPort,
 )
+from mlxctl.infrastructure.state_store import OperationalStateStore
 
 GIB = 1024**3
 
@@ -86,9 +89,15 @@ def selection(*, revision="2" * 40, trust=()):
     )
 
 
+def step_states(preview: Mapping[str, object]) -> dict[str, str]:
+    steps = cast(Sequence[Mapping[str, str]], preview["steps"])
+    return {step["id"]: step["state"] for step in steps}
+
+
 class TestSetupOperationPort:
     @pytest.fixture(autouse=True)
-    def _setup(self):
+    def _setup(self, tmp_path):
+        self.root = tmp_path
         compact = RecommendedProfile("compact", 16 * GIB, selection(revision="1" * 40))
         workstation = RecommendedProfile("workstation", 64 * GIB, selection())
         capacities = (
@@ -155,7 +164,7 @@ class TestSetupOperationPort:
             unrelated_settings=("Codex theme", "Hindsight bank ID"),
         )
 
-    def port(self, *, model=None, facts=None):
+    def port(self, *, model=None, facts=None, evidence=None):
         return SetupOperationPort(
             self.planner,
             preflight=lambda offline: (
@@ -174,7 +183,7 @@ class TestSetupOperationPort:
             clients=self.clients,
             supervisor=self.supervisor,
             verifier=self.verifier,
-            evidence=self.evidence,
+            evidence=evidence or self.evidence,
             removal_inventory=lambda: self.inventory,
         )
 
@@ -365,6 +374,73 @@ class TestSetupOperationPort:
 
         assert len(self.runtime.calls) == 1
         assert self.model.calls[0][0] == "model.install"
+
+    def test_returning_to_earlier_choices_uses_the_results_of_those_choices(self):
+        """Choose A, then B, then A: A's steps run again, with A's results."""
+
+        other = replace(
+            selection(),
+            runtime_name="mlx_lm",
+            runtime_version="0.31.3",
+            runtime_lock_digest="sha256:" + "b" * 64,
+            service_options={},
+        )
+        installs = []
+
+        def install(parameters):
+            runtime = parameters["runtime"]
+            installs.append(runtime)
+            return {
+                # Each installation differs, so a stale result is recognizable.
+                "installation_id": f"{runtime}-{len(installs)}",
+                "runtime": runtime,
+                "version": parameters["expected_version"],
+                "provenance": "tested",
+                "bundle_id": f"{runtime}-bundle",
+                "lock_sha256": parameters["expected_lock_digest"],
+            }
+
+        self.runtime = FakeOwner({"runtime.install": install})
+        evidence = OperationalSetupEvidenceStore(
+            OperationalStateStore(self.root / "state.sqlite3")
+        )
+        owners = {
+            "runtime.install": lambda: self.runtime.calls,
+            "model.install": lambda: self.model.calls,
+            "service.configure": lambda: [
+                call for call in self.config.calls if call[0] == "service.create"
+            ],
+            "service.start": lambda: [
+                call for call in self.supervisor.calls if call[0] == "service.start"
+            ],
+        }
+        runtimes = []
+
+        for choice in (selection(), other, selection()):
+            port = self.port(evidence=evidence)
+            preview = port.preview({"selection": choice})
+            before = {step: len(calls()) for step, calls in owners.items()}
+            result = port.execute(
+                "setup",
+                {
+                    "selection": choice,
+                    "confirmed": True,
+                    "plan_fingerprint": preview["plan_fingerprint"],
+                },
+            )
+
+            ready = [
+                step for step, state in step_states(preview).items() if state == "ready"
+            ]
+            assert isinstance(result["results"], Mapping)
+            assert list(result["results"]) == ready
+            for step, calls in owners.items():
+                assert len(calls()) - before[step] == (step in ready), step
+            runtimes.append(owners["service.configure"]()[-1][1]["runtime"])
+
+        assert runtimes == ["optiq-1", "mlx_lm-2", "optiq-3"]
+        rerun = self.port(evidence=evidence).preview({"selection": selection()})
+        assert set(step_states(rerun).values()) == {"complete"}
 
     def test_offline_missing_artifacts_block_before_any_owner_runs(self):
         port = self.port()
