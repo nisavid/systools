@@ -531,6 +531,7 @@ class TestExactRuntimeLaunchSupply:
                 str((model.snapshot_path / "kv_config.json").resolve()),
                 "--mtp",
             )
+            assert prepared.model == str(model.snapshot_path.resolve())
             assert prepared.environment == {
                 "METAL_DEVICE_WRAPPER_TYPE": "1",
                 "MLXCTL_SERVICE_NAME": "coding",

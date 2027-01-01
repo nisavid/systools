@@ -450,15 +450,17 @@ class ExactRuntimeLaunchSupply:
             assessed_risks=assessment.get("overridable_risks", ()),
         )
         required_capabilities = frozenset({"model", "host", "port", *options.keys()})
+        launched_model = str(options.get("model", snapshot))
         argv = self._launch_builder.build(
             runtime,
-            model=str(snapshot),
+            model=launched_model,
             host=host,
             port=port,
             options=options,
         )
         return PreparedLaunch(
             argv=argv,
+            model=launched_model,
             environment={
                 **self._environment,
                 "MLXCTL_SERVICE_NAME": str(service.name),

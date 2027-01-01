@@ -31,6 +31,7 @@ class PreparedLaunch:
     """An exact, capability-validated runtime launch."""
 
     argv: tuple[str, ...]
+    model: str
     environment: Mapping[str, str] = field(default_factory=dict)
     required_capabilities: frozenset[str] = frozenset()
     observed_capabilities: frozenset[str] = frozenset()
@@ -38,6 +39,8 @@ class PreparedLaunch:
     def __post_init__(self) -> None:
         if not self.argv or not self.argv[0]:
             raise ValueError("runtime launch requires a non-empty argv")
+        if not self.model:
+            raise ValueError("runtime launch requires a model")
         missing = self.required_capabilities - self.observed_capabilities
         if missing:
             raise CapabilityValidationError(
@@ -178,7 +181,14 @@ class ProcessProbe(Protocol):
 class GatewayRunner(Protocol):
     def start(self) -> None: ...
 
-    def set_route(self, service: str, state: str, endpoint: str | None) -> None: ...
+    def set_route(
+        self,
+        service: str,
+        state: str,
+        endpoint: str | None,
+        *,
+        launched_model: str | None = None,
+    ) -> None: ...
 
     def describe_route(self, route: GatewayRoute) -> None: ...
 
@@ -214,6 +224,7 @@ class _Run:
     process: ManagedProcess | None = None
     identity: ProcessIdentity | None = None
     launch: PreparedLaunch | None = None
+    launched_model: str | None = None
 
 
 class Supervisor:
@@ -395,7 +406,7 @@ class Supervisor:
             starting = ServiceRunStatus(
                 name, run_id, ServiceRunState.STARTING, upstream_port=port
             )
-            run = _Run(starting, service, launch=launch)
+            run = _Run(starting, service, launch=launch, launched_model=launch.model)
             self._runs[name] = run
             self._gateway.set_route(self._gateway_route(service), "unavailable", None)
             self._event_locked(operation_id, "launch_prepared", run_id=run_id)
@@ -446,7 +457,10 @@ class Supervisor:
                         pid=process.pid,
                     )
                     self._gateway.set_route(
-                        self._gateway_route(service), "ready", endpoint
+                        self._gateway_route(service),
+                        "ready",
+                        endpoint,
+                        launched_model=run.launched_model,
                     )
                     self._persist_run_locked(run)
                     self._finish_operation_locked(operation_id, "ready")
@@ -720,12 +734,16 @@ class Supervisor:
         )
         if desired is None:
             return None
-        status = self.service_status(str(desired.name))
+        with self._lock:
+            status = self.service_status(str(desired.name))
+            run = self._runs.get(str(desired.name))
         endpoint = None
+        launched_model = None
         route_state = "stopped"
         if status.state is ServiceRunState.READY and status.upstream_port is not None:
             route_state = "ready"
             endpoint = f"http://127.0.0.1:{status.upstream_port}"
+            launched_model = run.launched_model if run is not None else None
         elif status.state not in {ServiceRunState.STOPPED, ServiceRunState.REJECTED}:
             route_state = "unavailable"
         return GatewayRoute(
@@ -734,6 +752,7 @@ class Supervisor:
             endpoint=endpoint,
             model=str(desired.model_alias),
             runtime=desired.runtime_installation,
+            launched_model=launched_model,
         )
 
     def _status_locked(self, *, operation_id: str | None = None) -> SupervisorStatus:
@@ -818,11 +837,18 @@ class Supervisor:
             status = ServiceRunStatus(
                 service_name, run_id, ServiceRunState.READY, port, pid
             )
-            self._runs[service_name] = _Run(status, service, process, identity)
+            launched_model = snapshot.get("launched_model")
+            if not isinstance(launched_model, str) or not launched_model:
+                # Runs recorded before mlxctl stored the launched model.
+                launched_model = None
+            self._runs[service_name] = _Run(
+                status, service, process, identity, launched_model=launched_model
+            )
             self._gateway.set_route(
                 self._gateway_route(service),
                 "ready",
                 f"http://127.0.0.1:{port}",
+                launched_model=launched_model,
             )
 
     def _refresh_exits_locked(self) -> None:
@@ -934,6 +960,8 @@ class Supervisor:
             snapshot["upstream_port"] = run.status.upstream_port
         if run.identity is not None:
             snapshot["process_identity"] = run.identity.birth_token
+        if run.launched_model is not None:
+            snapshot["launched_model"] = run.launched_model
         if run.status.error is not None:
             snapshot["error"] = run.status.error
         self._state_store.put_snapshot(snapshot)

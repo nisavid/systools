@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import ipaddress
 import json
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -23,11 +24,13 @@ _REQUEST_HEADER_ALLOWLIST = frozenset(
     {"accept", "content-type", "user-agent", "x-request-id"}
 )
 _RESPONSE_HEADER_ALLOWLIST = frozenset(
-    {"cache-control", "content-encoding", "content-type", "x-request-id"}
+    {"cache-control", "content-type", "x-request-id"}
 )
 DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 DEFAULT_UPSTREAM_RESPONSE_TIMEOUT = 30.0
-_SSE_INSPECTION_LIMIT = 1024 * 1024
+# A request never changes what a server has loaded.
+_LOAD_SELECTORS = ("adapters", "adapter", "adapter_path", "draft_model")
+_SSE_BOUNDARY = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 _TERMINAL_RESPONSE_EVENTS = frozenset(
     {"response.completed", "response.failed", "response.incomplete"}
 )
@@ -42,6 +45,8 @@ class GatewayRoute:
     endpoint: str | None = None
     model: str | None = None
     runtime: str | None = None
+    # The model the runtime server was launched with. Clients never see it.
+    launched_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,19 +80,20 @@ class _UpstreamStreamingResponse(StreamingResponse):
         self,
         upstream: httpx.Response,
         *,
+        service: str,
         on_close: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> None:
         self._upstream = upstream
         self._on_close = on_close
-        content_type = upstream.headers.get("content-type", "").partition(";")[0]
-        content_encoding = upstream.headers.get("content-encoding", "identity")
-        body = (
-            _iter_sse_until_terminal(upstream)
-            if content_type.strip().lower() == "text/event-stream"
-            and content_encoding.strip().lower() in {"", "identity"}
-            else upstream.aiter_raw()
-        )
+        media_type = upstream.headers.get("content-type", "").partition(";")[0]
+        match media_type.strip().lower():
+            case "text/event-stream":
+                body = _iter_sse_events(upstream, service)
+            case "application/json":
+                body = _iter_json_body(upstream, service)
+            case _:
+                body = upstream.aiter_bytes()
         super().__init__(body, **kwargs)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -102,63 +108,98 @@ class _UpstreamStreamingResponse(StreamingResponse):
                     self._on_close = None
 
 
-async def _iter_sse_until_terminal(
-    upstream: httpx.Response,
+async def _iter_sse_events(
+    upstream: httpx.Response, service: str
 ) -> AsyncIterator[bytes]:
-    """Stop an SSE transport after its protocol-level terminal event."""
+    """Forward each event once complete, and stop after the terminal event."""
 
     pending = bytearray()
-    async for chunk in upstream.aiter_raw():
-        yield chunk
+    async for chunk in upstream.aiter_bytes():
+        # A separator may straddle chunks, so look back by its length less one.
+        scan_from = max(0, len(pending) - 3)
         pending.extend(chunk)
-        while True:
-            event = _pop_sse_event(pending)
-            if event is None:
-                break
-            if _is_terminal_sse_event(event):
-                return
-        if len(pending) > _SSE_INSPECTION_LIMIT:
-            del pending[:-_SSE_INSPECTION_LIMIT]
+        output = bytearray()
+        terminal = False
+        while (boundary := _SSE_BOUNDARY.search(pending, scan_from)) is not None:
+            separator = boundary.group()
+            event, is_terminal = _name_service_in_sse_event(
+                bytes(pending[: boundary.start()]),
+                service,
+                line_ending=separator[: len(separator) // 2],
+            )
+            output += event + separator
+            terminal = terminal or is_terminal
+            del pending[: boundary.end()]
+            scan_from = 0
+        if output:
+            yield bytes(output)
+        if terminal:
+            return
+    if pending:
+        event, _terminal = _name_service_in_sse_event(
+            bytes(pending), service, line_ending=b"\n"
+        )
+        yield event
 
 
-def _pop_sse_event(pending: bytearray) -> bytes | None:
-    boundaries = tuple(
-        (index, separator)
-        for separator in (b"\r\n\r\n", b"\n\n", b"\r\r")
-        if (index := pending.find(separator)) >= 0
-    )
-    if not boundaries:
-        return None
-    index, separator = min(boundaries, key=lambda item: item[0])
-    event = bytes(pending[:index])
-    del pending[: index + len(separator)]
-    return event
+def _name_service_in_sse_event(
+    event: bytes, service: str, *, line_ending: bytes
+) -> tuple[bytes, bool]:
+    """Return the event naming the service, and whether it ends the stream."""
 
-
-def _is_terminal_sse_event(event: bytes) -> bool:
     event_name = ""
     data_lines: list[bytes] = []
+    other_lines: list[bytes] = []
     for line in event.splitlines():
-        field, separator, value = line.partition(b":")
-        if not separator:
+        field, _separator, value = line.partition(b":")
+        if field == b"data":
+            data_lines.append(value.removeprefix(b" "))
             continue
-        value = value.lstrip(b" ")
+        other_lines.append(line)
         if field == b"event":
-            event_name = value.decode("utf-8", errors="replace")
-        elif field == b"data":
-            data_lines.append(value)
-    if event_name in _TERMINAL_RESPONSE_EVENTS:
-        return True
+            event_name = value.strip().decode("utf-8", errors="replace")
     data = b"\n".join(data_lines).strip()
-    if data == b"[DONE]":
-        return True
+    terminal = event_name in _TERMINAL_RESPONSE_EVENTS or data == b"[DONE]"
     try:
         payload = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return (
-        isinstance(payload, dict) and payload.get("type") in _TERMINAL_RESPONSE_EVENTS
-    )
+        return event, terminal
+    if not isinstance(payload, dict):
+        return event, terminal
+    terminal = terminal or payload.get("type") in _TERMINAL_RESPONSE_EVENTS
+    if _name_service(payload, service):
+        event = line_ending.join([*other_lines, b"data: " + _json_bytes(payload)])
+    return event, terminal
+
+
+async def _iter_json_body(
+    upstream: httpx.Response, service: str
+) -> AsyncIterator[bytes]:
+    """Forward one JSON document with the service's name as its model."""
+
+    body = b"".join([chunk async for chunk in upstream.aiter_bytes()])
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, dict) and _name_service(payload, service):
+        body = _json_bytes(payload)
+    yield body
+
+
+def _name_service(payload: dict[str, Any], service: str) -> bool:
+    """Put the service's name in the model fields of a response or event."""
+
+    changed = False
+    for item in (payload, payload.get("response")):
+        if isinstance(item, dict) and isinstance(item.get("model"), str):
+            item["model"] = service
+            changed = True
+    return changed
+
+
+def _json_bytes(payload: Mapping[str, object]) -> bytes:
+    return json.dumps(payload, separators=(",", ":")).encode()
 
 
 def validate_loopback_bind(host: str) -> str:
@@ -283,6 +324,16 @@ def create_gateway(
                 parameter="model",
             )
 
+        for selector in _LOAD_SELECTORS:
+            if payload.pop(selector, None) is not None:
+                return _error_response(
+                    400,
+                    "load_selector_not_allowed",
+                    f"The Gateway does not accept the {selector} field: a request never changes what a server has loaded.",
+                    action=f"Remove {selector} and retry.",
+                    parameter=selector,
+                )
+
         route = await _await_if_needed(route_resolver.resolve(service))
         if route is None:
             return _error_response(
@@ -308,6 +359,14 @@ def create_gateway(
                 action=f"Run mlxctl service inspect {service} for diagnostics.",
                 parameter="model",
                 retryable=True,
+            )
+        if route.launched_model is None:
+            return _error_response(
+                503,
+                "launched_model_unknown",
+                f"Inference Service {service!r} was started by an mlxctl version that did not record its launched model.",
+                action=f"Run mlxctl service stop {service}, then mlxctl service start {service}, and retry.",
+                parameter="model",
             )
         client_name = request.path_params.get("client")
         profile_name = request.path_params.get("profile")
@@ -340,7 +399,7 @@ def create_gateway(
                 profile.parameters,
                 responses=request.url.path.endswith("/responses"),
             )
-            body = json.dumps(payload, separators=(",", ":")).encode()
+        body = _json_bytes({**payload, "model": route.launched_model})
         try:
             origin = _validated_upstream_origin(route.endpoint)
         except ValueError:
@@ -369,9 +428,13 @@ def create_gateway(
             f"{origin}{_upstream_path(request.url.path)}",
             content=body,
             headers={
-                name: value
-                for name, value in request.headers.items()
-                if name.lower() in _REQUEST_HEADER_ALLOWLIST
+                **{
+                    name: value
+                    for name, value in request.headers.items()
+                    if name.lower() in _REQUEST_HEADER_ALLOWLIST
+                },
+                "content-type": "application/json",
+                "accept-encoding": "identity",
             },
             params=request.query_params,
         )
@@ -398,6 +461,7 @@ def create_gateway(
 
         return _UpstreamStreamingResponse(
             upstream,
+            service=service,
             on_close=(lambda: activity.end(service)) if activity is not None else None,
             status_code=upstream.status_code,
             headers={
