@@ -544,7 +544,6 @@ def create_gateway(
                 "content-type": "application/json",
                 "accept-encoding": "identity",
             },
-            params=request.query_params,
         )
         try:
             upstream = await asyncio.wait_for(

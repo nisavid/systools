@@ -240,7 +240,8 @@ runtime processes receive private dynamic upstream ports; clients continue to
 use the one Gateway port and select a route through the request's `model`
 field. Responses name the service in `model` too.
 
-A request never changes what a server has loaded. The Gateway answers a request
+A request through the Gateway never changes what a server has loaded. The
+Gateway does not forward a request's query string, and it answers a request
 that sets `adapters`, `adapter`, `adapter_path`, or `draft_model` with a 400
 error. Set a draft model in the service's launch options instead. Adapters depend
 on the runtime:

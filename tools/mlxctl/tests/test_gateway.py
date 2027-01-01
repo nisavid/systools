@@ -702,6 +702,7 @@ class SingleModelServer(ThreadingHTTPServer):
         self.loaded: tuple[object, ...] | None = (LAUNCHED_MODEL, None, "default")
         self.loads = 0
         self.bodies: list[dict[str, object]] = []
+        self.request_targets: list[str] = []
         self.release = threading.Event()
         self.release.set()
         self.released_in_time = True
@@ -734,6 +735,7 @@ class _SingleModelHandler(BaseHTTPRequestHandler):
         assert isinstance(server, SingleModelServer)
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         server.bodies.append(body)
+        server.request_targets.append(self.path)
         if not server.load(body):
             self._start(404, "application/json")
             self.wfile.write(b'{"error": "model not found"}')
@@ -833,6 +835,15 @@ class TestGatewayLaunchedModel:
             assert response.json()["model"] == "coding"
             assert LAUNCHED_MODEL not in response.text
         assert server.loads == 0
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_the_query_string_is_not_forwarded(
+        self, server: SingleModelServer, client: httpx.Client, path: str
+    ) -> None:
+        response = client.post(f"{path}?extra=value", json={"model": "coding"})
+
+        assert response.status_code == 200
+        assert server.request_targets == [path]
 
     @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
     def test_streamed_events_name_the_service_as_they_arrive(
