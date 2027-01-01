@@ -2,13 +2,21 @@ import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from typer.testing import CliRunner
 
 from mlxctl.application.catalogue import OperationKind, build_operation_catalogue
 from mlxctl.application.config_schema import validate_config
-from mlxctl.application.dispatch import ApplicationError, OperationRequest
+from mlxctl.application.dispatch import (
+    ApplicationError,
+    OperationDispatcher,
+    OperationRequest,
+)
+from mlxctl.application.manager import ApplicationManager
+from mlxctl.domain.resources import ServiceRunState
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.control_protocol import MAX_FRAME_BYTES
 from mlxctl.infrastructure.local_backend import (
@@ -26,8 +34,15 @@ from mlxctl.infrastructure.model_supply import (
     ModelSupply,
     VerificationResult,
 )
+from mlxctl.infrastructure.operation_ports import SupervisorOperationPort
 from mlxctl.infrastructure.runtime_supply import RuntimeCatalogue
 from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.supervisor_v1 import (
+    ServiceRunStatus,
+    ServiceTransition,
+    Supervisor,
+)
+from mlxctl.interfaces.cli import build_cli
 
 _EMPTY_CONFIG = """\
 schema_version = 1
@@ -859,6 +874,44 @@ class TestLocalOperationBackend:
             assert model.calls == []
             assert isinstance(result["resource"], Mapping)
             assert result["resource"]["run_id"] == "run-2"
+
+    @pytest.mark.parametrize("command", ["start", "restart"])
+    @pytest.mark.parametrize("output", [[], ["--plain"], ["--json"], ["--json-lines"]])
+    @pytest.mark.parametrize(
+        ("state", "exit_code"),
+        [
+            (ServiceRunState.REJECTED, 1),
+            (ServiceRunState.FAILED, 1),
+            (ServiceRunState.STARTING, 0),
+            (ServiceRunState.READY, 0),
+        ],
+    )
+    def test_cli_exit_status_reports_a_start_that_did_not_happen(
+        self,
+        command: str,
+        state: ServiceRunState,
+        exit_code: int,
+        output: list[str],
+        tmp_path: Path,
+    ) -> None:
+        run = ServiceRunStatus("coding", "run-1", state, error="the-reason")
+        supervisor = SimpleNamespace(
+            **{f"{command}_service": lambda _name: ServiceTransition("op-1", run)}
+        )
+        backend, _ = self._backend(
+            tmp_path, supervisor=SupervisorOperationPort(cast(Supervisor, supervisor))
+        )
+        catalogue = build_operation_catalogue()
+        dispatcher = OperationDispatcher(
+            catalogue, SimpleNamespace(activate=lambda: None)
+        )
+        ApplicationManager(catalogue, backend).register(dispatcher)
+        app = build_cli(dispatcher, catalogue, tui_launcher=lambda: 0)
+
+        result = CliRunner().invoke(app, ["service", command, "coding", *output])
+
+        assert result.exit_code == exit_code, result.output
+        assert "the-reason" in result.output
 
     def test_client_probe_content_is_forwarded_but_never_persisted(self) -> None:
         with TemporaryDirectory() as directory:

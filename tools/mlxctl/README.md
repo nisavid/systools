@@ -347,6 +347,65 @@ Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
 
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments, `mlx_lm`, and `mlx_vlm` do not have this problem; for those
+two runtimes, see the next section. The steps below keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
+```
+
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`.
+
+### An mlx_lm or mlx_vlm service that cannot start
+
+Earlier mlxctl versions refused to start these services with `runtime launcher is
+not inside the exact installation`. You do not need to reinstall the runtime. Stop
+the Supervisor, update mlxctl from an updated checkout, and start the service. Run
+the commands one at a time, because `supervisor stop` asks you to confirm:
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl service start NAME
+```
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,

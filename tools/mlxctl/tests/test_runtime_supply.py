@@ -1,4 +1,7 @@
+import subprocess
+import sys
 import tempfile
+import zipfile
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
@@ -13,6 +16,7 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeLaunchBuilder,
     RuntimeManager,
     RuntimeProbeResult,
+    SubprocessCommandRunner,
     SubprocessRuntimeProbe,
     UnsupportedLaunchOption,
 )
@@ -203,6 +207,9 @@ class TestSubprocessRuntimeProbe:
             base_python.touch()
             (root / "bin").mkdir(parents=True)
             (root / "bin/python").symlink_to(base_python)
+            (root / "pyvenv.cfg").write_text(
+                f"home = {directory}\nversion_info = 3.13.0\n"
+            )
             calls = []
 
             def run(argv, **options):
@@ -288,6 +295,90 @@ class TestSubprocessRuntimeProbe:
                 ).probe(definition, root)
 
 
+def _write_fake_optiq_wheel(directory: Path) -> Path:
+    """Write a wheel whose only content is an `optiq` console script."""
+
+    info = "mlx_optiq-0.0.1.dist-info"
+    wheel = directory / "mlx_optiq-0.0.1-py3-none-any.whl"
+    files = {
+        "fake_optiq.py": "def main():\n    print('--model --host --port')\n",
+        f"{info}/METADATA": "Metadata-Version: 2.1\nName: mlx-optiq\nVersion: 0.0.1\n",
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        f"{info}/entry_points.txt": "[console_scripts]\noptiq = fake_optiq:main\n",
+    }
+    record = "".join(f"{name},,\n" for name in (*files, f"{info}/RECORD"))
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, content in {**files, f"{info}/RECORD": record}.items():
+            archive.writestr(name, content)
+    return wheel
+
+
+@pytest.mark.parametrize("channel", ["tested", "custom"])
+def test_console_launcher_runs_from_the_installed_path(
+    channel: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wheel = _write_fake_optiq_wheel(tmp_path)
+    monkeypatch.chdir(tmp_path)  # away from this project's own uv version pin
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(tmp_path))
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
+    lock = tmp_path / "optiq.lock"
+    lock.write_text(f"{wheel}\n")
+    bundle = RuntimeBundle(
+        bundle_id="optiq-0.0.1-test",
+        runtime="optiq",
+        version="0.0.1",
+        python=sys.executable,
+        platform="macos-arm64",
+        lock_path=str(lock),
+        lock_sha256=sha256(lock.read_bytes()).hexdigest(),
+    )
+    manager = RuntimeManager(
+        RuntimeCatalogue.load_builtin(tested_bundles=(bundle,)),
+        runner=SubprocessCommandRunner(),
+        probe=SubprocessRuntimeProbe(),
+    )
+    root = tmp_path / "installed"
+
+    if channel == "tested":
+        installation = manager.install_tested(bundle.bundle_id, root)
+    else:
+        installation = manager.install_custom(
+            "optiq", "0.0.1", python=sys.executable, installation_root=root
+        )
+
+    completed = subprocess.run(
+        (*installation.launcher, "--help"), check=False, capture_output=True, text=True
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+class FailingFinalProbe(FakeProbe):
+    def probe(self, definition, root: Path) -> RuntimeProbeResult:
+        super().probe(definition, root)
+        raise RuntimeError("launcher does not run")
+
+
+def test_failed_probe_of_the_installed_path_leaves_nothing_behind(
+    tmp_path: Path,
+) -> None:
+    probe = FailingFinalProbe("0.3.3", set())
+    manager = RuntimeManager(
+        RuntimeCatalogue.load_builtin(),
+        runner=FakeRunner(),
+        probe=probe,
+        staging_token=lambda: "test",
+    )
+    root = tmp_path.resolve() / "installed"
+
+    with pytest.raises(RuntimeError, match="launcher does not run"):
+        manager.install_custom("optiq", "0.3.3", python="3.13", installation_root=root)
+
+    assert probe.roots == [root / "optiq-0.3.3-custom"]
+    assert list(root.iterdir()) == []
+
+
 class TestRuntimeManager:
     def test_tested_bundle_is_installed_immutably_from_an_exact_lock(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -321,7 +412,7 @@ class TestRuntimeManager:
             final = install_root / bundle.bundle_id
             stage = install_root / f".{bundle.bundle_id}.staging-test"
             assert runner.calls == [
-                ("uv", "venv", "--python", "3.13", str(stage)),
+                ("uv", "venv", "--relocatable", "--python", "3.13", str(stage)),
                 (
                     "uv",
                     "pip",
@@ -360,7 +451,7 @@ class TestRuntimeManager:
             final = install_root / "optiq-0.3.3-custom"
             stage = install_root / ".optiq-0.3.3-custom.staging-test"
             assert runner.calls == [
-                ("uv", "venv", "--python", "3.13", str(stage)),
+                ("uv", "venv", "--relocatable", "--python", "3.13", str(stage)),
                 (
                     "uv",
                     "pip",

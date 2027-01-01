@@ -123,6 +123,10 @@ class SubprocessRuntimeProbe:
         python = resolved_root / "bin/python"
         if not python.is_file():
             raise RuntimeSupplyError("runtime Python launcher is unavailable")
+        runs_as_module = definition.key in {"mlx_lm", "mlx_vlm"}
+        if runs_as_module:
+            # Refuse an environment here if its launch would be refused later.
+            locate_launcher(resolved_root, str(python))
         version_command = (
             str(python),
             "-c",
@@ -140,7 +144,7 @@ class SubprocessRuntimeProbe:
         if not version or len(version) > 128 or "\x00" in version:
             raise RuntimeSupplyError("runtime version probe returned invalid output")
 
-        if definition.key in {"mlx_lm", "mlx_vlm"}:
+        if runs_as_module:
             launcher_relative = ("bin/python", "-m", definition.launcher[0])
         else:
             console = (resolved_root / "bin" / definition.launcher[0]).resolve(
@@ -424,11 +428,19 @@ class RuntimeManager:
         stage = root / f".{installation_id}.staging-{staging_token}"
         if stage.exists():
             raise FileExistsError(f"runtime staging path already exists: {stage}")
+        created = stage
         try:
-            self._runner.run(("uv", "venv", "--python", python, str(stage)))
+            # The environment is built in staging and renamed, so its console
+            # scripts must not point at the staging path.
+            self._runner.run(
+                ("uv", "venv", "--relocatable", "--python", python, str(stage))
+            )
             self._runner.run(install_argv(stage))
-            result = self._probe.probe(definition, stage)
-            installation = self._installation(
+            stage.replace(final)
+            created = final
+            # Probe where the runtime will run from, not where it was built.
+            result = self._probe.probe(definition, final)
+            return self._installation(
                 installation_id=installation_id,
                 runtime=runtime,
                 expected_version=expected_version,
@@ -437,11 +449,9 @@ class RuntimeManager:
                 root=final,
                 result=result,
             )
-            stage.replace(final)
-            return installation
-        except Exception:
-            if stage.exists():
-                shutil.rmtree(stage)
+        except BaseException:
+            if created.exists():
+                shutil.rmtree(created)
             raise
 
     def _installation(
@@ -575,6 +585,101 @@ class RuntimeChangePlanner:
     ) -> None:
         if current.runtime != target.runtime:
             raise RuntimeSupplyError("runtime transitions require the same definition")
+
+
+def locate_launcher(root: Path, launcher: str) -> Path:
+    """Return a launcher's own path, which must be inside the resolved root.
+
+    The path is returned unresolved, because Python finds an environment's
+    packages from the path it was started as. A launcher that is a link may leave
+    the root only as `bin/python`, and only for the environment's base Python.
+    """
+
+    path = Path(launcher).expanduser()
+    try:
+        located = path.parent.resolve(strict=True) / path.name
+        target = located.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeSupplyError(
+            "runtime launcher is missing or is a broken link"
+        ) from error
+    if not located.is_relative_to(root):
+        raise RuntimeSupplyError(
+            "runtime launcher is not inside the exact installation"
+        )
+    if not target.is_relative_to(root) and (
+        located != root / "bin/python"
+        or not _leads_to_base_python(root, located, target)
+    ):
+        raise RuntimeSupplyError(
+            "runtime launcher links outside the exact installation to something "
+            "other than its base Python"
+        )
+    return located
+
+
+def _leads_to_base_python(root: Path, python: Path, target: Path) -> bool:
+    """Tell whether bin/python links to the base that its own pyvenv.cfg names.
+
+    The file is as writable as the launcher beside it. A match shows that the two
+    agree, not that nobody changed both or that the base Python is trustworthy.
+    """
+
+    config = root / "pyvenv.cfg"
+    try:
+        if config.is_symlink() or not config.is_file():
+            raise RuntimeSupplyError("pyvenv.cfg is not a regular file")
+        values: dict[str, str] = {}
+        for line in config.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip().lower()
+            if not separator:
+                continue
+            if key in values:
+                raise RuntimeSupplyError(f"pyvenv.cfg repeats {key!r}")
+            values[key] = value.strip()
+        # uv and virtualenv write version_info; the standard library, version.
+        version = re.match(
+            r"(\d+\.\d+)(?:\.|\Z)",
+            values.get("version_info", values.get("version", "")),
+        )
+        home = Path(values.get("home", ""))
+        if version is None or not home.is_absolute():
+            raise RuntimeSupplyError("pyvenv.cfg names no exact base Python")
+        home = home.resolve(strict=True)
+        if home.is_relative_to(root):
+            raise RuntimeSupplyError("pyvenv.cfg names the environment as its base")
+        name = f"python{version[1]}"
+        if (root / "lib" / f"{name}t").is_dir():
+            name += "t"  # free-threaded builds are installed under their own name
+        versioned = home / name
+        if versioned.exists() and versioned.resolve(strict=True) == target:
+            return True
+        # `python -m venv` links to the name it was run as, which can be the only
+        # name in that folder or a different build from the versioned one.
+        link = _first_link_outside(root, python)
+        return (
+            link.parent == home
+            and link.name in {"python", "python3"}
+            # That name may have moved to another Python version since.
+            and (
+                target.name == name
+                or re.fullmatch(r"python\d+\.\d+t?", target.name) is None
+            )
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeSupplyError(
+            f"runtime base Python cannot be established: {error}"
+        ) from error
+
+
+def _first_link_outside(root: Path, link: Path) -> Path:
+    """Follow a link that is known to leave the root to the first path outside."""
+
+    while link.is_relative_to(root):
+        following = link.parent / link.readlink()
+        link = following.parent.resolve(strict=True) / following.name
+    return link
 
 
 _SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
