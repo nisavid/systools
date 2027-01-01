@@ -734,16 +734,12 @@ class Supervisor:
         )
         if desired is None:
             return None
-        with self._lock:
-            status = self.service_status(str(desired.name))
-            run = self._runs.get(str(desired.name))
+        status = self.service_status(str(desired.name))
         endpoint = None
-        launched_model = None
         route_state = "stopped"
         if status.state is ServiceRunState.READY and status.upstream_port is not None:
             route_state = "ready"
             endpoint = f"http://127.0.0.1:{status.upstream_port}"
-            launched_model = run.launched_model if run is not None else None
         elif status.state not in {ServiceRunState.STOPPED, ServiceRunState.REJECTED}:
             route_state = "unavailable"
         return GatewayRoute(
@@ -752,7 +748,6 @@ class Supervisor:
             endpoint=endpoint,
             model=str(desired.model_alias),
             runtime=desired.runtime_installation,
-            launched_model=launched_model,
         )
 
     def _status_locked(self, *, operation_id: str | None = None) -> SupervisorStatus:

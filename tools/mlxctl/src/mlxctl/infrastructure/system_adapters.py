@@ -450,7 +450,8 @@ class ExactRuntimeLaunchSupply:
             assessed_risks=assessment.get("overridable_risks", ()),
         )
         required_capabilities = frozenset({"model", "host", "port", *options.keys()})
-        launched_model = str(options.get("model", snapshot))
+        # A `model` option overrides the snapshot, so the builder gets one model.
+        launched_model = str(options.pop("model", snapshot))
         argv = self._launch_builder.build(
             runtime,
             model=launched_model,

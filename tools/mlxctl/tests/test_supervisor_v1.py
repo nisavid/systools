@@ -573,9 +573,6 @@ class TestSupervisor:
             assert [run.service for run in recovered.runs] == ["coding"]
             assert response.status_code == 200
             assert response.json() == {"model": "coding"}
-            route = supervisor.resolve("coding")
-            assert route is not None
-            assert route.launched_model == launched
         assert [body["model"] for body in received] == [launched, launched]
         assert len(self.processes.launched) == 1
 
