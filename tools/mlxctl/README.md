@@ -347,6 +347,52 @@ Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
 
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
+keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
+```
+
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`.
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,
@@ -418,6 +464,19 @@ does not change the independently locked inference Runtime Installations.
 Source tests and entry-point smoke checks do not qualify Apple-silicon
 installation or live inference; deployment changes still need the scoped
 checks in [`docs/deployment-contract.md`](docs/deployment-contract.md).
+
+The `runtime-bundles` workflow covers the MLX-LM and OptiQ runtime locks. On a
+hosted Apple-silicon runner it installs each one, starts it, and has a small
+model answer: a text question for MLX-LM, and two image questions for OptiQ. It
+runs by hand and on pull requests that change a runtime lock, `bundles.json`,
+the test script, or the workflow. A virtual machine and a small model can miss
+problems that only show on real hardware or with large models.
+
+The workflow leaves out MLX-VLM, so treat that runtime as untested: on the
+hosted runner its locked server crashed on the first image request, and the
+request hung with no error. `mlxctl` still installs it under the `tested`
+channel until the update that fixes it. See
+[issue 67](https://github.com/nisavid/systools/issues/67).
 
 ## License
 

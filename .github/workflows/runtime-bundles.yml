@@ -1,0 +1,48 @@
+name: runtime-bundles
+
+# Installs tested runtime locks on Apple silicon and has a model answer.
+# mlx_vlm is left out until its update, because on the hosted runner its locked
+# server crashes on the first image request:
+# https://github.com/nisavid/systools/issues/67
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/runtime-bundles.yml
+      - tools/mlxctl/scripts/test_runtime_bundle.py
+      - tools/mlxctl/src/mlxctl/runtime_definitions/bundles.json
+      - tools/mlxctl/src/mlxctl/runtime_definitions/locks/*.in
+      - tools/mlxctl/src/mlxctl/runtime_definitions/locks/*.lock
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: runtime bundle (${{ matrix.runtime }})
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [mlx_lm, optiq]
+    defaults:
+      run:
+        working-directory: tools/mlxctl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version-file: tools/mlxctl/pyproject.toml
+          python-version: "3.13"
+          enable-cache: false
+      - name: Install the runtime and get an answer from a model
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          # A lock that lost its hashes must fail here, not install unchecked.
+          UV_REQUIRE_HASHES: "true"
+        run: |
+          uv run --locked python scripts/test_runtime_bundle.py \
+            "$RUNTIME" "$RUNNER_TEMP/runtime-bundle"

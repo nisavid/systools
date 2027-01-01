@@ -44,7 +44,7 @@ dev = [
 required-version = "==0.13.0"
 
 [tool.pyrefly]
-project-includes = ["src", "tests"]
+project-includes = ["src", "tests", "scripts"]
 search-path = ["src"]
 python-version = "3.11"
 preset = "default"
