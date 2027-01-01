@@ -254,7 +254,8 @@ on the runtime:
 To use several adapters with OptiQ, set up one service for each. Send chat
 requests to such a service, not Responses requests, which do not get the
 adapter applied for them. OptiQ also does not apply adapters when it streams
-experts, so set `stream_experts` to `false` for a service with an adapter.
+experts, so set `stream_experts` to `false` for a service with an adapter;
+the model then has to fit in memory.
 
 ```sh
 mlxctl service start assistant
