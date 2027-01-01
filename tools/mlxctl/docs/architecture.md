@@ -134,9 +134,11 @@ routes the OpenAI-compatible `model` field by Inference Service name.
 
 The Gateway sends each request with the model its Service Run was launched with,
 and puts the service's name back in the `model` field of JSON responses and
-streamed events, including `response.model`. The Supervisor records the launched model with the
-Service Run, so a recovered run receives the same model. A run recorded without
-one gets no requests until it is restarted.
+streamed events, including `response.model`. Where an upstream error contains
+the launched model, the Gateway replaces it with the service's name and leaves
+the rest of the error text as it was. The Supervisor records the launched model
+with the Service Run, so a recovered run receives the same model. A run recorded
+without one gets no requests until it is restarted.
 
 A request never changes what a server has loaded. The Gateway refuses a request
 that sets `adapters`, `adapter`, `adapter_path`, or `draft_model`, removes those

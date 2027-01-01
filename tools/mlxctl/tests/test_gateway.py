@@ -955,3 +955,79 @@ class TestGatewayLaunchedModel:
             response = client.post("/v1/responses", json={"model": "coding"})
 
         assert (response.status_code, response.content) == (404, b"Not Found")
+
+    @pytest.mark.parametrize("escape", [True, False])
+    @pytest.mark.parametrize(
+        ("status", "content_type", "template"),
+        [
+            (404, "application/json", '{"error": "no MODEL here"}'),
+            (500, "application/json", '{"detail": [{"msg": "no MODEL here"}]}'),
+            (500, "application/json", "no MODEL here"),
+            (502, "text/plain", "no MODEL here"),
+            (200, "text/event-stream", 'data: {"error": "no MODEL here"}\n\n'),
+            (200, "text/event-stream", "event: error\ndata: no MODEL here\n\n"),
+            (
+                200,
+                "text/event-stream",
+                (
+                    'data: {"type": "response.failed", '
+                    '"response": {"error": {"message": "no MODEL here"}}}\n\n'
+                ),
+            ),
+            (503, "text/event-stream", 'data: {"detail": "no MODEL here"}\n\n'),
+        ],
+    )
+    def test_upstream_errors_name_the_service_instead_of_the_launched_model(
+        self, status: int, content_type: str, template: str, escape: bool
+    ) -> None:
+        # JSON writes this quote and accent differently from plain text.
+        model = '/cache/modèle "a"/0123'
+        text = json.dumps(model, ensure_ascii=escape)[1:-1]
+        if escape:
+            text = text.replace("/", "\\/") if "{" in template else text
+        body = template.replace("MODEL", text).encode()
+        response = self._upstream_reply(status, content_type, body, model=model)
+
+        assert response.status_code == status
+        assert "no coding here" in response.text
+        assert "0123" not in response.text
+
+    @pytest.mark.parametrize(
+        ("status", "content_type", "body"),
+        [
+            # Only the launched model itself is replaced in an error.
+            (404, "application/json", b'{"error":  "no /cache/other here"}'),
+            # Generated text is not an error.
+            (200, "application/json", b'{"error": null, "text": "/cache/a"}'),
+            (200, "text/event-stream", b'data: {"error": null, "x": "/cache/a"}\n\n'),
+        ],
+    )
+    def test_other_upstream_text_is_unchanged(
+        self, status: int, content_type: str, body: bytes
+    ) -> None:
+        response = self._upstream_reply(status, content_type, body, model="/cache/a")
+
+        assert (response.status_code, response.content) == (status, body)
+
+    def _upstream_reply(
+        self, status: int, content_type: str, body: bytes, *, model: str
+    ) -> httpx.Response:
+        """Return what a client receives when the upstream sends this reply."""
+
+        upstream = FakeUpstreamClient()
+        # Split the reply inside the model.
+        middle = body.index(b"ache")
+        upstream.responses.append(
+            httpx.Response(
+                status,
+                headers={"content-type": content_type},
+                stream=ChunkStream([body[:middle], body[middle:]]),
+            )
+        )
+        route = GatewayRoute(
+            "coding", "ready", "http://127.0.0.1:49152", launched_model=model
+        )
+        app = create_gateway(FakeResolver([route]), client_factory=lambda: upstream)
+        with TestClient(app) as client:
+            reply = client.post("/v1/responses", json={"model": "coding"})
+        return httpx.Response(reply.status_code, content=reply.content)

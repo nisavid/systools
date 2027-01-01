@@ -34,6 +34,7 @@ _SSE_BOUNDARY = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 _TERMINAL_RESPONSE_EVENTS = frozenset(
     {"response.completed", "response.failed", "response.incomplete"}
 )
+_ERROR_EVENTS = frozenset({"error", "response.failed"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,7 @@ class _UpstreamStreamingResponse(StreamingResponse):
         upstream: httpx.Response,
         *,
         service: str,
+        launched_model: str,
         on_close: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -89,9 +91,11 @@ class _UpstreamStreamingResponse(StreamingResponse):
         media_type = upstream.headers.get("content-type", "").partition(";")[0]
         match media_type.strip().lower():
             case "text/event-stream":
-                body = _iter_sse_events(upstream, service)
+                body = _iter_sse_events(upstream, service, launched_model)
             case "application/json":
-                body = _iter_json_body(upstream, service)
+                body = _iter_whole_body(upstream, service, launched_model)
+            case _ if not upstream.is_success:
+                body = _iter_whole_body(upstream, service, launched_model)
             case _:
                 body = upstream.aiter_bytes()
         super().__init__(body, **kwargs)
@@ -109,7 +113,7 @@ class _UpstreamStreamingResponse(StreamingResponse):
 
 
 async def _iter_sse_events(
-    upstream: httpx.Response, service: str
+    upstream: httpx.Response, service: str, launched_model: str
 ) -> AsyncIterator[bytes]:
     """Forward each event once complete, and stop after the terminal event."""
 
@@ -125,6 +129,8 @@ async def _iter_sse_events(
             event, is_terminal = _name_service_in_sse_event(
                 bytes(pending[: boundary.start()]),
                 service,
+                launched_model,
+                is_error=not upstream.is_success,
                 line_ending=separator[: len(separator) // 2],
             )
             output += event + separator
@@ -137,13 +143,22 @@ async def _iter_sse_events(
             return
     if pending:
         event, _terminal = _name_service_in_sse_event(
-            bytes(pending), service, line_ending=b"\n"
+            bytes(pending),
+            service,
+            launched_model,
+            is_error=not upstream.is_success,
+            line_ending=b"\n",
         )
         yield event
 
 
 def _name_service_in_sse_event(
-    event: bytes, service: str, *, line_ending: bytes
+    event: bytes,
+    service: str,
+    launched_model: str,
+    *,
+    is_error: bool,
+    line_ending: bytes,
 ) -> tuple[bytes, bool]:
     """Return the event naming the service, and whether it ends the stream."""
 
@@ -160,31 +175,91 @@ def _name_service_in_sse_event(
             event_name = value.strip().decode("utf-8", errors="replace")
     data = b"\n".join(data_lines).strip()
     terminal = event_name in _TERMINAL_RESPONSE_EVENTS or data == b"[DONE]"
+    is_error = is_error or event_name in _ERROR_EVENTS
     try:
         payload = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError):
+        if is_error:
+            event = _replace_model_bytes(event, service, launched_model)
         return event, terminal
-    if not isinstance(payload, dict):
-        return event, terminal
-    terminal = terminal or payload.get("type") in _TERMINAL_RESPONSE_EVENTS
-    if _name_service(payload, service):
+    changed = False
+    if isinstance(payload, dict):
+        terminal = terminal or payload.get("type") in _TERMINAL_RESPONSE_EVENTS
+        is_error = (
+            is_error
+            or payload.get("type") in _ERROR_EVENTS
+            or payload.get("error") is not None
+        )
+        changed = _name_service(payload, service)
+    if is_error:
+        renamed = _replace_model(payload, service, launched_model)
+        changed = changed or renamed != payload
+        payload = renamed
+    if changed:
         event = line_ending.join([*other_lines, b"data: " + _json_bytes(payload)])
     return event, terminal
 
 
-async def _iter_json_body(
-    upstream: httpx.Response, service: str
+async def _iter_whole_body(
+    upstream: httpx.Response, service: str, launched_model: str
 ) -> AsyncIterator[bytes]:
-    """Forward one JSON document with the service's name as its model."""
+    """Forward one JSON document or error body, naming the service."""
 
+    is_error = not upstream.is_success
     body = b"".join([chunk async for chunk in upstream.aiter_bytes()])
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = None
-    if isinstance(payload, dict) and _name_service(payload, service):
-        body = _json_bytes(payload)
-    yield body
+        if is_error:
+            body = _replace_model_bytes(body, service, launched_model)
+        yield body
+        return
+    changed = isinstance(payload, dict) and _name_service(payload, service)
+    if is_error:
+        renamed = _replace_model(payload, service, launched_model)
+        changed = changed or renamed != payload
+        payload = renamed
+    yield _json_bytes(payload) if changed else body
+
+
+def _replace_model(value: Any, service: str, launched_model: str) -> Any:
+    """Replace the launched model in every string of a parsed error."""
+
+    match value:
+        case str():
+            for form in _model_forms(launched_model):
+                value = value.replace(form, service)
+            return value
+        case list():
+            return [_replace_model(item, service, launched_model) for item in value]
+        case dict():
+            return {
+                _replace_model(key, service, launched_model): _replace_model(
+                    item, service, launched_model
+                )
+                for key, item in value.items()
+            }
+        case _:
+            return value
+
+
+def _replace_model_bytes(text: bytes, service: str, launched_model: str) -> bytes:
+    """Replace the launched model in an error that is not JSON."""
+
+    for form in _model_forms(launched_model):
+        text = text.replace(form.encode(), service.encode())
+    return text
+
+
+def _model_forms(launched_model: str) -> tuple[str, ...]:
+    """Return the model as plain text and as it reads inside a JSON string."""
+
+    # Escaped forms come first: they can contain the plain one.
+    return (
+        json.dumps(launched_model)[1:-1],
+        json.dumps(launched_model, ensure_ascii=False)[1:-1],
+        launched_model,
+    )
 
 
 def _name_service(payload: dict[str, Any], service: str) -> bool:
@@ -198,7 +273,7 @@ def _name_service(payload: dict[str, Any], service: str) -> bool:
     return changed
 
 
-def _json_bytes(payload: Mapping[str, object]) -> bytes:
+def _json_bytes(payload: object) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
@@ -462,6 +537,7 @@ def create_gateway(
         return _UpstreamStreamingResponse(
             upstream,
             service=service,
+            launched_model=route.launched_model,
             on_close=(lambda: activity.end(service)) if activity is not None else None,
             status_code=upstream.status_code,
             headers={
