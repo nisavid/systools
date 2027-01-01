@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -89,15 +89,13 @@ class _UpstreamStreamingResponse(StreamingResponse):
         self._upstream = upstream
         self._on_close = on_close
         media_type = upstream.headers.get("content-type", "").partition(";")[0]
-        match media_type.strip().lower():
-            case "text/event-stream":
-                body = _iter_sse_events(upstream, service, launched_model)
-            case "application/json":
-                body = _iter_whole_body(upstream, service, launched_model)
-            case _ if not upstream.is_success:
-                body = _iter_whole_body(upstream, service, launched_model)
-            case _:
-                body = upstream.aiter_bytes()
+        media_type = media_type.strip().lower()
+        if media_type == "text/event-stream":
+            body = _iter_sse_events(upstream, service, launched_model)
+        elif media_type == "application/json" or not upstream.is_success:
+            body = _iter_whole_body(upstream, service, launched_model)
+        else:
+            body = upstream.aiter_bytes()
         super().__init__(body, **kwargs)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -174,30 +172,18 @@ def _name_service_in_sse_event(
         if field == b"event":
             event_name = value.strip().decode("utf-8", errors="replace")
     data = b"\n".join(data_lines).strip()
-    terminal = event_name in _TERMINAL_RESPONSE_EVENTS or data == b"[DONE]"
-    is_error = is_error or event_name in _ERROR_EVENTS
-    try:
-        payload = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        if is_error:
-            event = _replace_model_bytes(event, service, launched_model)
+    reply = _name_service_in_reply(
+        data, service, launched_model, is_error=is_error, event_name=event_name
+    )
+    terminal = reply.is_terminal or data == b"[DONE]"
+    lines = other_lines
+    if reply.is_error:
+        lines = [_replace_model_bytes(line, service, launched_model) for line in lines]
+    if reply.data == data and lines == other_lines:
         return event, terminal
-    changed = False
-    if isinstance(payload, dict):
-        terminal = terminal or payload.get("type") in _TERMINAL_RESPONSE_EVENTS
-        is_error = (
-            is_error
-            or payload.get("type") in _ERROR_EVENTS
-            or payload.get("error") is not None
-        )
-        changed = _name_service(payload, service)
-    if is_error:
-        renamed = _replace_model(payload, service, launched_model)
-        changed = changed or renamed != payload
-        payload = renamed
-    if changed:
-        event = line_ending.join([*other_lines, b"data: " + _json_bytes(payload)])
-    return event, terminal
+    if data_lines:
+        lines = [*lines, *(b"data: " + line for line in reply.data.split(b"\n"))]
+    return line_ending.join(lines), terminal
 
 
 async def _iter_whole_body(
@@ -205,21 +191,68 @@ async def _iter_whole_body(
 ) -> AsyncIterator[bytes]:
     """Forward one JSON document or error body, naming the service."""
 
-    is_error = not upstream.is_success
     body = b"".join([chunk async for chunk in upstream.aiter_bytes()])
+    yield _name_service_in_reply(
+        body, service, launched_model, is_error=not upstream.is_success
+    ).data
+
+
+class _NamedReply(NamedTuple):
+    """A reply body or event data that names the service."""
+
+    data: bytes
+    is_error: bool
+    is_terminal: bool
+
+
+def _name_service_in_reply(
+    data: bytes,
+    service: str,
+    launched_model: str,
+    *,
+    is_error: bool,
+    event_name: str = "",
+) -> _NamedReply:
+    """Name the service in `model` fields, and throughout an error.
+
+    `is_error` says whether the HTTP status already marks the reply as an error.
+    Data that needs no change is returned as it came.
+    """
+
+    is_error = is_error or event_name in _ERROR_EVENTS
+    is_terminal = event_name in _TERMINAL_RESPONSE_EVENTS
     try:
-        payload = json.loads(body)
+        payload = json.loads(data)
+        changed = False
+        if isinstance(payload, dict):
+            kind = str(payload.get("type"))
+            is_terminal = is_terminal or kind in _TERMINAL_RESPONSE_EVENTS
+            is_error = is_error or kind in _ERROR_EVENTS or _reports_failure(payload)
+            changed = _name_service(payload, service)
+        if is_error:
+            renamed = _replace_model(payload, service, launched_model)
+            changed = changed or renamed != payload
+            payload = renamed
+        if changed:
+            data = _json_bytes(payload)
     except (UnicodeDecodeError, json.JSONDecodeError):
         if is_error:
-            body = _replace_model_bytes(body, service, launched_model)
-        yield body
-        return
-    changed = isinstance(payload, dict) and _name_service(payload, service)
-    if is_error:
-        renamed = _replace_model(payload, service, launched_model)
-        changed = changed or renamed != payload
-        payload = renamed
-    yield _json_bytes(payload) if changed else body
+            data = _replace_model_bytes(data, service, launched_model)
+    except (ValueError, RecursionError):
+        # Python refuses very long integers and very deep nesting. The fields
+        # cannot be told apart here, so replace the model wherever it appears.
+        data = _replace_model_bytes(data, service, launched_model)
+    return _NamedReply(data, is_error, is_terminal)
+
+
+def _reports_failure(payload: dict[str, Any]) -> bool:
+    """Return whether a reply, or the response in an event, failed."""
+
+    return any(
+        isinstance(item, dict)
+        and (item.get("error") is not None or item.get("status") == "failed")
+        for item in (payload, payload.get("response"))
+    )
 
 
 def _replace_model(value: Any, service: str, launched_model: str) -> Any:
@@ -244,7 +277,7 @@ def _replace_model(value: Any, service: str, launched_model: str) -> Any:
 
 
 def _replace_model_bytes(text: bytes, service: str, launched_model: str) -> bytes:
-    """Replace the launched model in an error that is not JSON."""
+    """Replace the launched model in text that cannot be handled as JSON."""
 
     for form in _model_forms(launched_model):
         text = text.replace(form.encode(), service.encode())
@@ -268,8 +301,8 @@ def _name_service(payload: dict[str, Any], service: str) -> bool:
     changed = False
     for item in (payload, payload.get("response")):
         if isinstance(item, dict) and isinstance(item.get("model"), str):
+            changed = changed or item["model"] != service
             item["model"] = service
-            changed = True
     return changed
 
 

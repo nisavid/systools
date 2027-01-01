@@ -963,6 +963,12 @@ class TestGatewayLaunchedModel:
             (404, "application/json", '{"error": "no MODEL here"}'),
             (500, "application/json", '{"detail": [{"msg": "no MODEL here"}]}'),
             (500, "application/json", "no MODEL here"),
+            (200, "application/json", '{"error": "no MODEL here"}'),
+            (
+                200,
+                "application/json",
+                '{"status": "failed", "error": null, "reason": "no MODEL here"}',
+            ),
             (502, "text/plain", "no MODEL here"),
             (200, "text/event-stream", 'data: {"error": "no MODEL here"}\n\n'),
             (200, "text/event-stream", "event: error\ndata: no MODEL here\n\n"),
@@ -975,6 +981,7 @@ class TestGatewayLaunchedModel:
                 ),
             ),
             (503, "text/event-stream", 'data: {"detail": "no MODEL here"}\n\n'),
+            (503, "text/event-stream", "no MODEL here"),
         ],
     )
     def test_upstream_errors_name_the_service_instead_of_the_launched_model(
@@ -997,6 +1004,8 @@ class TestGatewayLaunchedModel:
         [
             # Only the launched model itself is replaced in an error.
             (404, "application/json", b'{"error":  "no /cache/other here"}'),
+            # A reply that already names the service needs no change.
+            (200, "application/json", b'{"model":  "coding", "text": "/cache/a"}'),
             # Generated text is not an error.
             (200, "application/json", b'{"error": null, "text": "/cache/a"}'),
             (200, "text/event-stream", b'data: {"error": null, "x": "/cache/a"}\n\n'),
@@ -1008,6 +1017,34 @@ class TestGatewayLaunchedModel:
         response = self._upstream_reply(status, content_type, body, model="/cache/a")
 
         assert (response.status_code, response.content) == (status, body)
+
+    @pytest.mark.parametrize("status", [200, 500])
+    @pytest.mark.parametrize(
+        "extra",
+        ["9" * 5000, "[" * 5000 + "]" * 5000, "[" * 200_000 + "]" * 200_000],
+        ids=["long integer", "deep", "very deep"],
+    )
+    @pytest.mark.parametrize("streamed", [True, False])
+    def test_json_python_cannot_handle_arrives_whole(
+        self, status: int, extra: str, streamed: bool
+    ) -> None:
+        body = '{"model": "MODEL", "error": "no MODEL here", "extra": ' + extra + "}"
+        content_type = "application/json"
+        if streamed:
+            body = f"data: {body}\n\n"
+            content_type = "text/event-stream"
+
+        response = self._upstream_reply(
+            status,
+            content_type,
+            body.replace("MODEL", "/cache/a").encode(),
+            model="/cache/a",
+        )
+
+        assert response.status_code == status
+        # Newer Python versions can handle the nesting and then drop the spaces.
+        received = response.text.replace(" ", "")
+        assert received == body.replace("MODEL", "coding").replace(" ", "")
 
     def _upstream_reply(
         self, status: int, content_type: str, body: bytes, *, model: str
