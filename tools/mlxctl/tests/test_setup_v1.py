@@ -7,6 +7,7 @@ import pytest
 from mlxctl.application.setup import (
     CapacityProfile,
     ExactSetupSelection,
+    InstalledArtifacts,
     PlanExecutionError,
     RecommendedProfile,
     RemovalInventory,
@@ -193,6 +194,61 @@ class TestSetupV1:
             SetupRequest(selection=self.compact.selection),
         )
         assert expert.profile_name == "custom"
+
+    def test_disk_is_required_only_until_the_runtime_and_model_are_installed(
+        self, subtests: pytest.Subtests
+    ) -> None:
+        planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
+        short = SetupPreflight("darwin", "arm64", 48 * GIB, 24 * GIB - 1, True)
+        enough = replace(short, disk_free_bytes=24 * GIB)
+        exact = SetupRequest(
+            selection=replace(self.compact.selection, service_name="mine")
+        )
+
+        for request in (None, exact):
+            for artifacts in (
+                InstalledArtifacts(),
+                InstalledArtifacts(runtime=True),
+                InstalledArtifacts(model=True),
+            ):
+                with (
+                    subtests.test(request=request, artifacts=artifacts),
+                    pytest.raises(ValueError, match="free disk"),
+                ):
+                    planner.plan(
+                        short,
+                        request,
+                        installed=lambda _selection, found=artifacts: found,
+                    )
+            with subtests.test(request=request, artifacts="enough disk"):
+                planner.plan(enough, request)
+            with subtests.test(request=request, artifacts="both installed"):
+                plan = planner.plan(
+                    short,
+                    request,
+                    installed=lambda _selection: InstalledArtifacts(True, True),
+                )
+                assert "installed" in plan.disk.description
+
+    def test_users_own_model_is_not_held_to_the_recommended_models_disk(self) -> None:
+        planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
+        short = SetupPreflight("darwin", "arm64", 48 * GIB, 4 * GIB, True)
+
+        defaults, _capacity = planner.defaults(short, None)
+        plan = planner.plan(
+            short,
+            SetupRequest(selection=replace(defaults, model_revision="7" * 40)),
+        )
+
+        assert plan.disk.minimum_bytes is None
+
+    def test_installed_artifacts_do_not_need_the_network(self) -> None:
+        plan = self.planner.plan(
+            SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, False),
+            installed=lambda _selection: InstalledArtifacts(True, True),
+        )
+
+        assert {step.state for step in plan.steps} == {StepState.READY}
 
     def test_service_identity_and_options_are_exact_immutable_plan_inputs(self) -> None:
         facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)

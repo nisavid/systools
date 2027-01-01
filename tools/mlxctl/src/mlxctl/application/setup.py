@@ -248,6 +248,40 @@ class RecommendedProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class InstalledArtifacts:
+    """Which downloads of a selection desired state already registers."""
+
+    runtime: bool = False
+    model: bool = False
+
+
+InstalledProvider = Callable[[ExactSetupSelection], InstalledArtifacts]
+
+
+@dataclass(frozen=True, slots=True)
+class DiskRequirement:
+    """The free disk a selection needs; None when its model's need is unknown."""
+
+    minimum_bytes: int | None
+    already_installed: bool = False
+
+    @property
+    def description(self) -> str:
+        if self.already_installed:
+            return "No more disk is needed: the runtime and model are installed."
+        if self.minimum_bytes is None:
+            return "Not checked: mlxctl does not know how much disk this model needs."
+        return f"At least {_gib(self.minimum_bytes)} of free disk is required."
+
+    def satisfied_by(self, free_bytes: int) -> bool:
+        return (
+            self.already_installed
+            or self.minimum_bytes is None
+            or free_bytes >= self.minimum_bytes
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SetupRequest:
     selection: ExactSetupSelection | None = None
     capacity_profile: str | None = None
@@ -312,6 +346,7 @@ class SetupPlan:
     offline: bool
     editable: bool
     confirmation_required: bool
+    disk: DiskRequirement = DiskRequirement(None)
     capacity_profile: CapacityProfile | None = None
     # What completed each step that the plan shows as complete, by step ID.
     evidence: Mapping[str, SetupEvidence] = field(default_factory=dict)
@@ -445,11 +480,12 @@ class SetupPlanner:
         request: SetupRequest | None = None,
         *,
         evidence: Sequence[SetupEvidence] = (),
+        installed: InstalledProvider = lambda _selection: InstalledArtifacts(),
     ) -> SetupPlan:
         self._validate_machine(preflight)
         request = request or SetupRequest()
         if request.selection is None:
-            profile = self._recommend(preflight.memory_bytes, preflight.disk_free_bytes)
+            profile = self._recommend(preflight, installed)
             selection = profile.selection
         else:
             profile = None
@@ -457,12 +493,7 @@ class SetupPlanner:
         capacity_name = request.capacity_profile
         if capacity_name is None and request.selection is None:
             capacity_name = self._default_capacity_profile
-        capacity = self._capacity_profiles.get(capacity_name) if capacity_name else None
-        if capacity_name and capacity is None:
-            accepted = ", ".join(self._capacity_profiles) or "none"
-            raise ValueError(
-                f"unknown capacity profile {capacity_name!r}; accepted values: {accepted}"
-            )
+        capacity = self._capacity(capacity_name)
         if capacity is not None:
             selection = self._apply_capacity(selection, capacity)
         selection.validate_exact()
@@ -474,8 +505,16 @@ class SetupPlanner:
             if not request.confirmed:
                 raise ValueError("noninteractive setup must be explicitly confirmed")
 
+        artifacts = installed(selection)
+        disk = self._disk_requirement(selection, artifacts)
+        if not disk.satisfied_by(preflight.disk_free_bytes):
+            raise ValueError(
+                f"not enough free disk for this setup. {disk.description} "
+                f"{_gib(preflight.disk_free_bytes)} is free"
+            )
+
         counted: dict[str, SetupEvidence] = {}
-        specifications = self._setup_specs(preflight, selection)
+        specifications = self._setup_specs(preflight, selection, disk, artifacts)
         steps: list[PlanStep] = []
         dependency_blocked = False
         for step_id, title, inputs, network_required in specifications:
@@ -509,9 +548,36 @@ class SetupPlanner:
             offline=not preflight.online,
             editable=not request.noninteractive,
             confirmation_required=not request.confirmed,
+            disk=disk,
             capacity_profile=capacity,
             evidence=counted,
         )
+
+    def defaults(
+        self, preflight: SetupPreflight, capacity_name: str | None
+    ) -> tuple[ExactSetupSelection, str | None]:
+        """Return the selection and capacity that a user's own choices start from.
+
+        Those choices may name another model, so the disk that the recommendation
+        needs cannot refuse them here; plan() checks the resulting selection.
+        """
+
+        self._validate_machine(preflight)
+        selection = self._recommend(preflight, None).selection
+        capacity = self._capacity(capacity_name or self._default_capacity_profile)
+        if capacity is None:
+            return selection, None
+        return self._apply_capacity(selection, capacity), capacity.name
+
+    def _capacity(self, name: str | None) -> CapacityProfile | None:
+        if not name:
+            return None
+        if name not in self._capacity_profiles:
+            accepted = ", ".join(self._capacity_profiles) or "none"
+            raise ValueError(
+                f"unknown capacity profile {name!r}; accepted values: {accepted}"
+            )
+        return self._capacity_profiles[name]
 
     def preview(self, plan: SetupPlan) -> SetupPreview:
         selection = plan.selection
@@ -684,12 +750,21 @@ class SetupPlanner:
         )
         return self.apply(synthetic, execute)
 
-    def _recommend(self, memory_bytes: int, disk_free_bytes: int) -> RecommendedProfile:
+    def _recommend(
+        self, preflight: SetupPreflight, installed: InstalledProvider | None
+    ) -> RecommendedProfile:
+        """Choose the largest profile that fits; without `installed`, by memory."""
+
         eligible = [
             profile
             for profile in self._profiles
-            if profile.minimum_memory_bytes <= memory_bytes
-            and profile.minimum_disk_bytes <= disk_free_bytes
+            if profile.minimum_memory_bytes <= preflight.memory_bytes
+            and (
+                installed is None
+                or self._disk_requirement(
+                    profile.selection, installed(profile.selection)
+                ).satisfied_by(preflight.disk_free_bytes)
+            )
         ]
         if not eligible:
             smallest = self._profiles[0]
@@ -702,6 +777,20 @@ class SetupPlanner:
             )
         return eligible[-1]
 
+    def _disk_requirement(
+        self, selection: ExactSetupSelection, installed: InstalledArtifacts
+    ) -> DiskRequirement:
+        known = [
+            profile.minimum_disk_bytes
+            for profile in self._profiles
+            if (profile.selection.model_repository, profile.selection.model_revision)
+            == (selection.model_repository, selection.model_revision)
+        ]
+        return DiskRequirement(
+            max(known, default=None),
+            already_installed=installed.runtime and installed.model,
+        )
+
     @staticmethod
     def _validate_machine(preflight: SetupPreflight) -> None:
         if preflight.platform != "darwin" or preflight.machine != "arm64":
@@ -711,7 +800,10 @@ class SetupPlanner:
 
     @staticmethod
     def _setup_specs(
-        preflight: SetupPreflight, selection: ExactSetupSelection
+        preflight: SetupPreflight,
+        selection: ExactSetupSelection,
+        disk: DiskRequirement,
+        installed: InstalledArtifacts,
     ) -> tuple[tuple[str, str, Mapping[str, object], bool], ...]:
         common = {
             "runtime": selection.runtime_name,
@@ -733,7 +825,13 @@ class SetupPlanner:
                     "platform": preflight.platform,
                     "machine": preflight.machine,
                     "memory_bytes": preflight.memory_bytes,
-                    "disk_free_bytes": preflight.disk_free_bytes,
+                    # Free disk changes from one moment to the next, so the plan
+                    # names what setup needs, not what was free at review.
+                    "minimum_disk_bytes": (
+                        "not checked"
+                        if disk.minimum_bytes is None
+                        else disk.minimum_bytes
+                    ),
                 },
                 False,
             ),
@@ -764,7 +862,7 @@ class SetupPlanner:
                     "version": selection.runtime_version,
                     "lock_digest": selection.runtime_lock_digest,
                 },
-                True,
+                not installed.runtime,
             ),
             (
                 "model.install",
@@ -775,7 +873,7 @@ class SetupPlanner:
                     "alias": selection.model_alias,
                     "trust_grants": selection.trust_grants,
                 },
-                True,
+                not installed.model,
             ),
             ("service.configure", "Configure the Inference Service", common, False),
             (
@@ -803,6 +901,10 @@ class SetupPlanner:
                 False,
             ),
         )
+
+
+def _gib(size: int) -> str:
+    return f"{size / 1024**3:.1f} GiB"
 
 
 def _fingerprint(step_id: str, inputs: Mapping[str, object]) -> str:

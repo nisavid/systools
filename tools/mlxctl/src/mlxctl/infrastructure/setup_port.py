@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import (
     ExactSetupSelection,
+    InstalledProvider,
     PlanExecutionError,
     PlanStep,
     RemovalInventory,
@@ -116,6 +117,7 @@ class SetupOperationPort:
         verifier: OperationOwner,
         evidence: EvidenceStore,
         removal_inventory: RemovalInventoryProvider,
+        installed: InstalledProvider,
     ) -> None:
         self._planner = planner
         self._preflight = preflight
@@ -127,6 +129,7 @@ class SetupOperationPort:
         self._verifier = verifier
         self._evidence = evidence
         self._removal_inventory = removal_inventory
+        self._installed = installed
 
     def preview(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         plan = self._setup_plan(parameters)
@@ -248,24 +251,20 @@ class SetupOperationPort:
                         + ", ".join(missing)
                     )
                 selection = _selection(parameters, self._planner.expert_template)
-                explicit_selection = True
+            elif _has_selection(parameters):
+                defaults, capacity_name = self._planner.defaults(facts, capacity_name)
+                selection = _selection(parameters, defaults)
             else:
-                baseline = self._planner.plan(
-                    facts,
-                    SetupRequest(capacity_profile=capacity_name),
-                    evidence=prior,
-                )
-                if capacity_name is None and baseline.capacity_profile is not None:
-                    capacity_name = baseline.capacity_profile.name
-                selection = _selection(parameters, baseline.selection)
-                explicit_selection = _has_selection(parameters)
+                selection = None
             request = SetupRequest(
-                selection=selection if explicit_selection else None,
+                selection=selection,
                 capacity_profile=capacity_name,
                 noninteractive=bool(parameters.get("noninteractive", False)),
                 confirmed=parameters.get("confirmed") is True,
             )
-            return self._planner.plan(facts, request, evidence=prior)
+            return self._planner.plan(
+                facts, request, evidence=prior, installed=self._installed
+            )
         except ValueError as error:
             raise ApplicationError("invalid_setup", str(error)) from error
 
@@ -319,6 +318,12 @@ class SetupOperationPort:
                 "context_window": preview.context_window,
             },
             "preflight": _plain(plan.preflight),
+            "disk": {
+                "required_bytes": (
+                    0 if plan.disk.already_installed else plan.disk.minimum_bytes
+                ),
+                "description": plan.disk.description,
+            },
             "steps": [_plain(step) for step in preview.steps],
             "offline_note": preview.offline_note,
         }

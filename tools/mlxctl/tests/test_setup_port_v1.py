@@ -9,6 +9,7 @@ from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import (
     CapacityProfile,
     ExactSetupSelection,
+    InstalledArtifacts,
     RecommendedProfile,
     RemovalInventory,
     SetupPlanner,
@@ -153,6 +154,7 @@ class TestSetupOperationPort:
             {"verify.request": {"ok": True, "text": "mlxctl ready"}}
         )
         self.evidence = FakeEvidenceStore()
+        self.installed = InstalledArtifacts()
         self.inventory = RemovalInventory(
             running_services=("coding",),
             registered=True,
@@ -185,6 +187,7 @@ class TestSetupOperationPort:
             verifier=self.verifier,
             evidence=evidence or self.evidence,
             removal_inventory=lambda: self.inventory,
+            installed=lambda _selection: self.installed,
         )
 
     def test_preview_is_exact_machine_aware_editable_and_side_effect_free(self):
@@ -215,6 +218,53 @@ class TestSetupOperationPort:
             + self.clients.calls
             + self.supervisor.calls
         ) == []
+
+    def test_changing_free_disk_does_not_change_the_reviewed_plan(self):
+        preview = self.port().preview({})
+        busier = replace(self.facts, disk_free_bytes=self.facts.disk_free_bytes - 1)
+
+        result = self.port(facts=busier).execute(
+            "setup",
+            {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]},
+        )
+
+        assert result["state"] == "complete"
+
+    def test_disk_that_runs_short_after_review_stops_setup_before_any_change(self):
+        self.planner = SetupPlanner(
+            (
+                RecommendedProfile(
+                    "workstation", 64 * GIB, selection(), minimum_disk_bytes=24 * GIB
+                ),
+            )
+        )
+        preview = self.port().preview({})
+        short = replace(self.facts, disk_free_bytes=24 * GIB - 1)
+
+        with pytest.raises(ApplicationError, match="free disk"):
+            self.port(facts=short).execute(
+                "setup",
+                {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]},
+            )
+
+        assert self.config.calls + self.supervisor.calls + self.runtime.calls == []
+
+    def test_plan_says_when_a_models_disk_need_is_not_checked(self):
+        known = self.port().preview({})
+        unknown = self.port().preview({"selection": selection(revision="9" * 40)})
+
+        assert known["disk"] == {
+            "required_bytes": 0,
+            "description": "At least 0.0 GiB of free disk is required.",
+        }
+        assert unknown["disk"] == {
+            "required_bytes": None,
+            "description": (
+                "Not checked: mlxctl does not know how much disk this model needs."
+            ),
+        }
+        steps = cast(Sequence[Mapping[str, Mapping[str, object]]], unknown["steps"])
+        assert steps[0]["inputs"]["minimum_disk_bytes"] == "not checked"
 
     def test_capacity_choice_is_discoverable_and_changes_plan_identity(self):
         baseline = self.port().preview({})

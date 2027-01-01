@@ -78,6 +78,7 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeManager,
     SubprocessRuntimeProbe,
 )
+from mlxctl.infrastructure.setup_desired_state import SetupDesiredState
 from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
     SetupOperationPort,
@@ -460,6 +461,9 @@ def compose_local(
         removal_inventory=lambda: removal_inventory(
             paths, launchd, config_store, hub_supply, resolved_home
         ),
+        installed=SetupDesiredState(
+            config_store, RuntimeCatalogue.load_builtin()
+        ).installed,
     )
     application = compose_application(
         paths=paths,
