@@ -875,6 +875,7 @@ class TestLocalOperationBackend:
             assert isinstance(result["resource"], Mapping)
             assert result["resource"]["run_id"] == "run-2"
 
+    @pytest.mark.parametrize("command", ["start", "restart"])
     @pytest.mark.parametrize("output", [[], ["--plain"], ["--json"], ["--json-lines"]])
     @pytest.mark.parametrize(
         ("state", "exit_code"),
@@ -886,11 +887,16 @@ class TestLocalOperationBackend:
         ],
     )
     def test_cli_exit_status_reports_a_start_that_did_not_happen(
-        self, state: ServiceRunState, exit_code: int, output: list[str], tmp_path: Path
+        self,
+        command: str,
+        state: ServiceRunState,
+        exit_code: int,
+        output: list[str],
+        tmp_path: Path,
     ) -> None:
         run = ServiceRunStatus("coding", "run-1", state, error="the-reason")
         supervisor = SimpleNamespace(
-            start_service=lambda _name: ServiceTransition("op-1", run)
+            **{f"{command}_service": lambda _name: ServiceTransition("op-1", run)}
         )
         backend, _ = self._backend(
             tmp_path, supervisor=SupervisorOperationPort(cast(Supervisor, supervisor))
@@ -902,7 +908,7 @@ class TestLocalOperationBackend:
         ApplicationManager(catalogue, backend).register(dispatcher)
         app = build_cli(dispatcher, catalogue, tui_launcher=lambda: 0)
 
-        result = CliRunner().invoke(app, ["service", "start", "coding", *output])
+        result = CliRunner().invoke(app, ["service", command, "coding", *output])
 
         assert result.exit_code == exit_code, result.output
         assert "the-reason" in result.output

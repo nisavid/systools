@@ -341,7 +341,7 @@ def _invoke(
         "ready",
     }:
         raise typer.Exit(1)
-    if operation == "service.start":
+    if operation in {"service.start", "service.restart"}:
         transition = result.value.get("resource")
         run = transition.get("run") if isinstance(transition, Mapping) else None
         if isinstance(run, Mapping) and run.get("state") in {"rejected", "failed"}:
