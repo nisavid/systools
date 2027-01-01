@@ -24,7 +24,11 @@ from mlxctl.infrastructure.model_supply import (
     ModelRevision,
     ModelSupply,
 )
-from mlxctl.infrastructure.mutation_plan import mutation_plan, plan_fingerprint
+from mlxctl.infrastructure.mutation_plan import (
+    mutation_plan,
+    plan_fingerprint,
+    trust_grant,
+)
 from mlxctl.infrastructure.mutation_plan import plain as _plain
 from mlxctl.infrastructure.runtime_supply import RuntimeCatalogue
 from mlxctl.infrastructure.state_store import OperationalStateStore
@@ -218,6 +222,7 @@ class LocalOperationBackend:
             request.parameters,
             confirmation_required=operation.confirmation,
             config_revision=config_revision,
+            config=config,
         )
         parameters = cast(dict[str, object], resolved["parameters"])
         if request.name == "model.install":
@@ -287,10 +292,6 @@ class LocalOperationBackend:
                 for name, service in config.services.items()
                 if service.runtime_installation == resource
             )
-        elif request.name.startswith("service."):
-            resource = str(parameters.get("resource", parameters.get("service", "")))
-            if resource in config.services:
-                resolved["current"] = _plain(config.services[resource])
         elif request.name == "model.uninstall":
             resource = str(parameters.get("resource", ""))
             installation = self._model_installation_name(resource, config)
@@ -1249,16 +1250,13 @@ class LocalOperationBackend:
                     "accepted_risks must be a JSON array of nonempty strings",
                 )
             return self._state_store.put_snapshot(
-                {
-                    "kind": "trust",
-                    "id": f"{installation_name}@{runtime}",
-                    "version": revision,
-                    "model_installation": installation_name,
-                    "repository": model.revision.repository,
-                    "revision": revision,
-                    "runtime_installation": runtime,
-                    "accepted_risks": list(accepted),
-                }
+                trust_grant(
+                    installation_name,
+                    model.revision.repository,
+                    revision,
+                    runtime,
+                    accepted,
+                )
             )
 
         model_uninstall: tuple[str, tuple[str, ...]] | None = None

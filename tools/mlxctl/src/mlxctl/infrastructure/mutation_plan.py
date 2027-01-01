@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, overload
+
+from mlxctl.application.config_schema import MlxctlConfig
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -18,10 +20,14 @@ def mutation_plan(
     *,
     confirmation_required: bool,
     config_revision: str | None,
+    config: MlxctlConfig,
 ) -> dict[str, object]:
-    """Return the fields every resolved plan has, whatever the operation adds."""
+    """Return the plan that resolves from desired state alone.
 
-    return {
+    Operations on runtimes and models add what they resolve elsewhere.
+    """
+
+    plan: dict[str, object] = {
         "schema_version": 1,
         "operation": operation,
         "confirmation_required": confirmation_required,
@@ -31,6 +37,32 @@ def mutation_plan(
             for key, value in parameters.items()
             if key not in {"confirmed", "plan_fingerprint"}
         },
+    }
+    if operation.startswith("service."):
+        resource = str(parameters.get("resource", parameters.get("service", "")))
+        if resource in config.services:
+            plan["current"] = plain(config.services[resource])
+    return plan
+
+
+def trust_grant(
+    model_installation: str,
+    repository: str,
+    revision: str,
+    runtime_installation: str,
+    accepted_risks: Sequence[str],
+) -> dict[str, object]:
+    """Return the record that trusts one Model Revision in one runtime."""
+
+    return {
+        "kind": "trust",
+        "id": f"{model_installation}@{runtime_installation}",
+        "version": revision,
+        "model_installation": model_installation,
+        "repository": repository,
+        "revision": revision,
+        "runtime_installation": runtime_installation,
+        "accepted_risks": list(accepted_risks),
     }
 
 

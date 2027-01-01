@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -67,6 +68,7 @@ from mlxctl.infrastructure.production_host import (
     configured_model_installations,
     default_sampling,
     plain,
+    planned_client_table,
     removal_inventory,
     resolve_uv,
     sampling_profile,
@@ -301,11 +303,9 @@ class _DispatcherOwner:
     def __init__(
         self,
         application: ApplicationComposition,
-        config_store: ConfigStore[MlxctlConfig],
         state_remover: OperationOwner,
     ) -> None:
         self._application = application
-        self._config_store = config_store
         self._state_remover = state_remover
 
     def execute(
@@ -313,8 +313,6 @@ class _DispatcherOwner:
     ) -> Mapping[str, object]:
         if operation == "state.remove":
             return self._state_remover.execute(operation, parameters)
-        if not self._config_store.exists:
-            self._config_store.import_text("schema_version = 1\n")
         result = self._application.dispatcher.execute(
             OperationRequest(operation, parameters)
         )
@@ -461,9 +459,13 @@ def compose_local(
         removal_inventory=lambda: removal_inventory(
             paths, launchd, config_store, hub_supply, resolved_home
         ),
-        installed=SetupDesiredState(
-            config_store, RuntimeCatalogue.load_builtin()
-        ).installed,
+        desired_state=SetupDesiredState(
+            config_store,
+            state_store,
+            RuntimeCatalogue.load_builtin(),
+            paths.runtime_dir.resolve(),
+            partial(planned_client_table, credential_path=paths.gateway_credential),
+        ),
     )
     application = compose_application(
         paths=paths,
@@ -482,7 +484,6 @@ def compose_local(
     config_owner.bind(
         _DispatcherOwner(
             application,
-            config_store,
             OwnedStateRemover(
                 (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)
             ),

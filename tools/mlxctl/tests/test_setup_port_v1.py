@@ -1,6 +1,7 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -47,6 +48,30 @@ class FakeEvidenceStore:
 
     def record(self, evidence):
         self.items.append(evidence)
+
+
+class FakeDesiredState:
+    """Desired state that nobody else changes; the real one has its own tests."""
+
+    runtime_id = "optiq-0.3.3-tested"
+    accepted_risks = ("remote_code",)
+    identity: Mapping[str, object] = {"config_revision": None}
+    changes = ()
+
+    def installed(self, selection):
+        return InstalledArtifacts()
+
+    def review(self, plan, material):
+        return self
+
+    def guard(self):
+        pass
+
+    def confirm(self, operation, parameters):
+        return {**parameters, "confirmed": True, "plan_fingerprint": "reviewed"}
+
+    def written(self, step_id, result, client=""):
+        pass
 
 
 class FakeOperationalState:
@@ -149,12 +174,12 @@ class TestSetupOperationPort:
         )
         self.config = FakeOwner()
         self.clients = FakeOwner()
-        self.supervisor = FakeOwner()
+        self.supervisor = FakeOwner({"service.start": {"run": {"state": "ready"}}})
         self.verifier = FakeOwner(
             {"verify.request": {"ok": True, "text": "mlxctl ready"}}
         )
         self.evidence = FakeEvidenceStore()
-        self.installed = InstalledArtifacts()
+        self.desired_state = FakeDesiredState()
         self.inventory = RemovalInventory(
             running_services=("coding",),
             registered=True,
@@ -187,7 +212,8 @@ class TestSetupOperationPort:
             verifier=self.verifier,
             evidence=evidence or self.evidence,
             removal_inventory=lambda: self.inventory,
-            installed=lambda _selection: self.installed,
+            desired_state=self.desired_state,
+            sleep=lambda _seconds: None,
         )
 
     def test_preview_is_exact_machine_aware_editable_and_side_effect_free(self):
@@ -298,6 +324,7 @@ class TestSetupOperationPort:
                 "channel": "tested",
                 "expected_version": "0.3.3",
                 "expected_lock_digest": "a" * 64,
+                "accept_existing": True,
                 "confirmed": True,
             },
         )
@@ -354,6 +381,149 @@ class TestSetupOperationPort:
         trust = next(call for call in self.config.calls if call[0] == "model.trust")
         assert trust[1]["accepted_risks"] == ("remote_code",)
         assert trust[1]["revision"] == "2" * 40
+
+    def _run(self, selected=None, **port):
+        parameters = {"selection": selected or selection()}
+        preview = self.port(**port).preview(parameters)
+        return preview, lambda: self.port(**port).execute(
+            "setup",
+            {
+                **parameters,
+                "confirmed": True,
+                "plan_fingerprint": preview["plan_fingerprint"],
+            },
+        )
+
+    def test_trust_is_its_own_step_after_the_model_is_installed(self):
+        """A trust step that fails does not repeat the model download."""
+
+        trusted = selection(trust=("remote_code",))
+        self.config = FakeOwner(fail="model.trust")
+        preview, run = self._run(trusted)
+        steps = list(step_states(preview))
+        assert steps.index("model.trust") == steps.index("model.install") + 1
+        assert steps.index("model.trust") < steps.index("service.configure")
+        with pytest.raises(ApplicationError, match=r"model\.trust"):
+            run()
+
+        self.config = FakeOwner()
+        preview, run = self._run(trusted)
+        assert step_states(preview)["model.install"] == "complete"
+        assert step_states(preview)["model.trust"] == "ready"
+        assert run()["state"] == "complete"
+        assert len(self.model.calls) == 1
+
+    def test_trust_does_not_carry_over_to_another_runtime(self):
+        trusted = selection(trust=("remote_code",))
+        _preview, run = self._run(trusted)
+        run()
+        assert step_states(self._run(trusted)[0])["model.trust"] == "complete"
+
+        for changed in (
+            replace(trusted, runtime_version="0.3.4"),
+            replace(trusted, runtime_lock_digest="sha256:" + "c" * 64),
+        ):
+            preview, _run = self._run(changed)
+            assert step_states(preview)["model.trust"] == "ready"
+            assert step_states(preview)["model.install"] == "complete"
+
+    @pytest.mark.parametrize("state", ["rejected", "failed", "stopping"])
+    def test_setup_fails_when_the_service_does_not_become_ready(self, state):
+        self.supervisor = FakeOwner(
+            {"service.start": {"run": {"state": state, "error": "not enough memory"}}}
+        )
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError) as raised:
+            run()
+
+        assert raised.value.code == "setup_interrupted"
+        assert f"its run is {state}: not enough memory" in raised.value.message
+        assert "mlxctl service logs coding" in raised.value.next_actions
+        assert self.verifier.calls == []
+        assert step_states(self._run()[0])["service.start"] == "ready"
+
+    @pytest.mark.parametrize(
+        ("states", "starts"),
+        [(["starting", "starting", "ready"], 3), (["starting"] * 500, 120)],
+    )
+    def test_setup_waits_a_bounded_time_for_a_run_that_is_starting(
+        self, states, starts
+    ):
+        remaining = iter(states)
+        self.supervisor = FakeOwner(
+            {"service.start": lambda _parameters: {"run": {"state": next(remaining)}}}
+        )
+        _preview, run = self._run()
+
+        if states[-1] == "ready":
+            assert run()["state"] == "complete"
+        else:
+            with pytest.raises(ApplicationError, match="its run is starting"):
+                run()
+
+        calls = [name for name, _parameters in self.supervisor.calls]
+        assert calls.count("service.start") == starts
+
+    def test_interrupted_setup_says_how_to_continue(self):
+        self.model = FakeOwner(fail="model.install")
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError) as raised:
+            run()
+
+        assert "Run the same setup command again" in raised.value.message
+        assert raised.value.next_actions[0] == "mlxctl setup"
+
+    def test_unusable_registered_runtime_names_the_repair_commands(self):
+        def unusable(_parameters):
+            raise ApplicationError("runtime_unusable", "its launcher cannot run")
+
+        self.runtime = FakeOwner({"runtime.install": unusable})
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError) as raised:
+            run()
+
+        assert raised.value.code == "runtime_unusable"
+        assert "its launcher cannot run" in raised.value.message
+        readme = (Path(__file__).parents[1] / "README.md").read_text()
+        assert "### An OptiQ service that cannot start" in readme
+        commands = raised.value.next_actions
+        assert commands[-1] == "mlxctl setup"
+        for command in commands[:-1]:
+            # The README names the tested installation this fake stands in for.
+            shipped = command.replace("0.3.3-tested", "0.3.3-py313-macos-arm64")
+            assert f"\n{shipped}\n" in readme
+
+    def test_client_files_are_not_copied_into_results_or_evidence(self):
+        self.clients = FakeOwner(
+            {
+                "client.configure": {
+                    "preview": [{"path": ["model"], "before": "private", "after": "x"}],
+                    "result": {
+                        "changed": True,
+                        "changes": [
+                            {"path": ["model"], "before": "private", "after": "x"}
+                        ],
+                        "backup_path": Path("/home/someone/backup"),
+                        "manifest_path": Path("/home/someone/manifest"),
+                    },
+                }
+            }
+        )
+        _preview, run = self._run()
+
+        result = run()
+
+        json.dumps(result)
+        configured = {"changed": True, "changes": [["model"]]}
+        assert isinstance(result["results"], Mapping)
+        assert result["results"]["client.configure"] == {
+            "codex": configured,
+            "hindsight": configured,
+        }
+        assert "private" not in "".join(item.detail for item in self.evidence.items)
 
     def test_missing_or_changed_plan_fingerprint_never_mutates(self):
         port = self.port()

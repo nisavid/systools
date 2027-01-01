@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from mlxctl.domain.resources import ActivationPolicy, ResourceName
 
 # Bump whenever setup must recycle mlxd to load a changed control/schema contract.
-SUPERVISOR_SETUP_PROTOCOL = 2
+SUPERVISOR_SETUP_PROTOCOL = 3
 
 
 class StepState(StrEnum):
@@ -861,6 +861,9 @@ class SetupPlanner:
                     "name": selection.runtime_name,
                     "version": selection.runtime_version,
                     "lock_digest": selection.runtime_lock_digest,
+                    # What earlier versions recorded does not show that the
+                    # installation can start, so it is checked once more.
+                    "setup_protocol": SUPERVISOR_SETUP_PROTOCOL,
                 },
                 not installed.runtime,
             ),
@@ -871,9 +874,30 @@ class SetupPlanner:
                     "repository": selection.model_repository,
                     "revision": selection.model_revision,
                     "alias": selection.model_alias,
-                    "trust_grants": selection.trust_grants,
                 },
                 not installed.model,
+            ),
+            *(
+                (
+                    (
+                        "model.trust",
+                        "Trust the Model Revision in this Runtime Installation",
+                        {
+                            "repository": selection.model_repository,
+                            "revision": selection.model_revision,
+                            "alias": selection.model_alias,
+                            # Trust is for one exact runtime: a new one is a new
+                            # step, which the user reviews again.
+                            "runtime": selection.runtime_name,
+                            "runtime_version": selection.runtime_version,
+                            "lock_digest": selection.runtime_lock_digest,
+                            "accepted_risks": selection.trust_grants,
+                        },
+                        False,
+                    ),
+                )
+                if selection.trust_grants
+                else ()
             ),
             ("service.configure", "Configure the Inference Service", common, False),
             (
@@ -886,6 +910,7 @@ class SetupPlanner:
                     "route": selection.service_route,
                     "endpoint": selection.gateway_endpoint,
                     "sampling_profiles": selection.sampling_profiles,
+                    "context_window": selection.context_window,
                 },
                 False,
             ),
