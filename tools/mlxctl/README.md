@@ -465,13 +465,17 @@ Source tests and entry-point smoke checks do not qualify Apple-silicon
 installation or live inference; deployment changes still need the scoped
 checks in [`docs/deployment-contract.md`](docs/deployment-contract.md).
 
-The `runtime-bundles` workflow covers the tested runtime locks. On a hosted
-Apple-silicon runner it installs each one, starts it, and has a small model
-answer: a text question for MLX-LM, and two image questions for MLX-VLM and
-OptiQ. It runs by hand and on
-pull requests that change a runtime lock, `bundles.json`, the test script, or
-the workflow. A virtual machine and a small model can miss problems that only
-show on real hardware or with large models.
+The `runtime-bundles` workflow covers the MLX-LM and OptiQ runtime locks. On a
+hosted Apple-silicon runner it installs each one, starts it, and has a small
+model answer: a text question for MLX-LM, and two image questions for OptiQ. It
+runs by hand and on pull requests that change a runtime lock, `bundles.json`,
+the test script, or the workflow. A virtual machine and a small model can miss
+problems that only show on real hardware or with large models.
+
+The workflow leaves out MLX-VLM, so treat that runtime as untested: on the
+hosted runner its locked server crashed on the first image request, and the
+request hung with no error. See
+[issue 67](https://github.com/nisavid/systools/issues/67).
 
 ## License
 

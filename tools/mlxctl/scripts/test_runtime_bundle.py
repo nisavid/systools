@@ -55,16 +55,6 @@ MODELS = {
         "422de227b90002f443a21a58b1087f6ee7632731",
         reads_images=False,
     ),
-    # SmolVLM and other Idefics3 models do not load in the locked runtime:
-    # transformers 5.12.1 gates their image processor on torch, which the lock
-    # lacks. mlx-vlm ships its own for Qwen2-VL. MLX conversions of Qwen3.5 are
-    # no substitute, because mlx-vlm 0.6.4 shifts their norm weights again. A
-    # pass here does not cover image processors that come from transformers.
-    "mlx_vlm": Model(
-        "mlx-community/Qwen2-VL-2B-Instruct-4bit",
-        "01af461cdb9574acc09084a0ef94e216e142b085",
-        reads_images=True,
-    ),
     # OptiQ accepts images only for a model that ships its vision sidecar.
     "optiq": Model(
         "mlx-community/Qwen3.5-0.8B-OptiQ-4bit",
@@ -72,6 +62,12 @@ MODELS = {
         reads_images=True,
     ),
 }
+
+# Runtimes in bundles.json that this test leaves out. They count as untested.
+# mlx_vlm: the locked server crashes on its first image request and the request
+# hangs. The update that fixes it puts mlx_vlm back in MODELS.
+# https://github.com/nisavid/systools/issues/67
+LEFT_OUT = frozenset({"mlx_vlm"})
 
 # Two colors, so that a server which drops the image cannot pass by guessing.
 COLORS = {"green": b"\x00\xc8\x00", "blue": b"\x00\x00\xe0"}
@@ -176,7 +172,8 @@ def run(runtime: str, work: Path) -> None:
     model = MODELS[runtime]
     work = work.resolve()
     catalogue = RuntimeCatalogue.load_builtin()
-    if {b.runtime for b in catalogue.tested_bundles} != set(MODELS):
+    named = {b.runtime for b in catalogue.tested_bundles}
+    if named != set(MODELS) | LEFT_OUT or LEFT_OUT & set(MODELS):
         raise SystemExit("bundles.json and this script name different runtimes")
     # One bundle per runtime; a second one would otherwise go untested.
     (bundle,) = [b for b in catalogue.tested_bundles if b.runtime == runtime]

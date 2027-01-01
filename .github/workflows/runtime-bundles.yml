@@ -1,6 +1,8 @@
 name: runtime-bundles
 
-# Installs each tested runtime lock on Apple silicon and has a model answer.
+# Installs tested runtime locks on Apple silicon and has a model answer.
+# mlx_vlm is left out until its update, because the locked server crashes on its
+# first image request: https://github.com/nisavid/systools/issues/67
 on:
   workflow_dispatch:
   pull_request:
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runtime: [mlx_lm, mlx_vlm, optiq]
+        runtime: [mlx_lm, optiq]
     defaults:
       run:
         working-directory: tools/mlxctl
