@@ -251,6 +251,11 @@ on the runtime:
 - **OptiQ** applies an adapter set in the launch options when there is exactly
   one. With two or more, a request through the Gateway cannot pick one.
 
+To use several adapters with OptiQ, set up one service for each. Send chat
+requests to such a service, not Responses requests, which do not get the
+adapter applied for them. OptiQ also does not apply adapters when it streams
+experts, so set `stream_experts` to `false` for a service with an adapter.
+
 ```sh
 mlxctl service start assistant
 mlxctl service list
