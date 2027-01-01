@@ -95,12 +95,14 @@ installation until it is safely pruned.
 
 Each launch checks that the launcher's own path is inside the Runtime
 Installation, then starts that path rather than the file it links to, because
-Python finds an environment's packages from the path it was started as. The one
-link that may leave the installation is `bin/python`, and only to the base Python
-that the environment's `pyvenv.cfg` names. The same check runs before an
-`mlx_lm` or `mlx_vlm` environment is probed for installation or adoption. It
-catches a launcher and a `pyvenv.cfg` that disagree. It does not detect an
-environment where both were changed, and it does not vouch for the base Python.
+Python finds an environment's packages from the path it was started as. A
+launcher that is a link may leave the installation only if it is `bin/python`,
+and only for the base Python that the environment's `pyvenv.cfg` names. The same
+check runs before an `mlx_lm` or `mlx_vlm` environment is probed for installation
+or adoption. It catches a launcher and a `pyvenv.cfg` that disagree. It does not
+detect an environment where both were changed, and it does not vouch for the base
+Python. Only the launcher is checked: not the installed packages, nor the Python
+that OptiQ's console script runs with.
 
 Launch options are negotiated against the exact installation before process
 creation. An option is never emitted merely because its Runtime Definition

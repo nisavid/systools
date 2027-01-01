@@ -608,7 +608,8 @@ def locate_launcher(root: Path, launcher: str) -> Path:
             "runtime launcher is not inside the exact installation"
         )
     if not target.is_relative_to(root) and (
-        located != root / "bin/python" or target != _base_python(root)
+        located != root / "bin/python"
+        or not _leads_to_base_python(root, located, target)
     ):
         raise RuntimeSupplyError(
             "runtime launcher links outside the exact installation to something "
@@ -617,8 +618,8 @@ def locate_launcher(root: Path, launcher: str) -> Path:
     return located
 
 
-def _base_python(root: Path) -> Path:
-    """Resolve the base Python that an environment's own pyvenv.cfg names.
+def _leads_to_base_python(root: Path, python: Path, target: Path) -> bool:
+    """Tell whether bin/python links to the base that its own pyvenv.cfg names.
 
     The file is as writable as the launcher beside it. A match shows that the two
     agree, not that nobody changed both or that the base Python is trustworthy.
@@ -651,11 +652,34 @@ def _base_python(root: Path) -> Path:
         name = f"python{version[1]}"
         if (root / "lib" / f"{name}t").is_dir():
             name += "t"  # free-threaded builds are installed under their own name
-        return (home / name).resolve(strict=True)
+        versioned = home / name
+        if versioned.exists() and versioned.resolve(strict=True) == target:
+            return True
+        # `python -m venv` links to the name it was run as, which can be the only
+        # name in that folder or a different build from the versioned one.
+        link = _first_link_outside(root, python)
+        return (
+            link.parent == home
+            and link.name in {"python", "python3"}
+            # That name may have moved to another Python version since.
+            and (
+                target.name == name
+                or re.fullmatch(r"python\d+\.\d+t?", target.name) is None
+            )
+        )
     except (OSError, RuntimeError, ValueError) as error:
         raise RuntimeSupplyError(
             f"runtime base Python cannot be established: {error}"
         ) from error
+
+
+def _first_link_outside(root: Path, link: Path) -> Path:
+    """Follow a link that is known to leave the root to the first path outside."""
+
+    while link.is_relative_to(root):
+        following = link.parent / link.readlink()
+        link = following.parent.resolve(strict=True) / following.name
+    return link
 
 
 _SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")

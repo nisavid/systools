@@ -351,8 +351,8 @@ use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 
 mlxctl versions before this fix installed OptiQ with a launcher that points at a
 folder that no longer exists, so reinstall any OptiQ runtime they installed.
-Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
-keep your services, their settings, and your client configuration.
+Adopted environments, `mlx_lm`, and `mlx_vlm` do not have this problem; for those
+two runtimes, see the next section. The steps below keep your services, their settings, and your client configuration.
 
 First stop the Supervisor and update mlxctl from an updated checkout. A running
 Supervisor keeps using the old code, and `supervisor restart` does not replace it.
@@ -392,6 +392,19 @@ the tested runtime; move any that should use the custom one with `mlxctl runtime
 `mlxctl service edit NAME --runtime optiq-VERSION-custom`.
 
 Then run `mlxctl service start NAME`.
+
+### An mlx_lm or mlx_vlm service that cannot start
+
+Earlier mlxctl versions refused to start these services with `runtime launcher is
+not inside the exact installation`. You do not need to reinstall the runtime. Stop
+the Supervisor, update mlxctl from an updated checkout, and start the service. Run
+the commands one at a time, because `supervisor stop` asks you to confirm:
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl service start NAME
+```
 
 ## Understand the resource model
 

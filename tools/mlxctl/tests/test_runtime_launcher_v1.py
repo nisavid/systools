@@ -334,6 +334,66 @@ class TestLocateLauncher:
         with pytest.raises(RuntimeSupplyError, match="other than its base Python"):
             locate_launcher(root, str(root / "bin/python"))
 
+    @pytest.mark.parametrize("name", ["python3", "python"])
+    def test_accepts_a_real_environment_whose_base_has_no_versioned_name(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        home = tmp_path.resolve() / "base"
+        home.mkdir()
+        (home / name).symlink_to(Path(sys.executable).resolve())
+        root = tmp_path.resolve() / "environment"
+        subprocess.run(
+            (str(home / name), "-m", "venv", "--without-pip", str(root)), check=True
+        )
+        assert not (
+            home / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        ).exists()
+
+        assert locate_launcher(root, str(root / "bin/python")) == root / "bin/python"
+
+    @pytest.mark.parametrize("name", ["python3", "python"])
+    def test_accepts_an_unversioned_base_that_is_a_file(
+        self, root: Path, tmp_path: Path, name: str
+    ) -> None:
+        python = self._base(tmp_path / "base", name)
+        self._configure(root, f"home = {python.parent}\nversion = 3.13.0\n")
+        _relink(root / "bin/python", python)
+
+        assert locate_launcher(root, str(root / "bin/python")) == root / "bin/python"
+
+    def test_accepts_an_unversioned_base_of_another_patch_build(
+        self, root: Path, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "base"
+        self._base(home, "python3.13")
+        (home / "python3").symlink_to(self._base(tmp_path / "3.13.1/bin", "python3.13"))
+        self._configure(root, f"home = {home}\nversion = 3.13.1\n")
+        _relink(root / "bin/python", home / "python3")
+
+        assert locate_launcher(root, str(root / "bin/python")) == root / "bin/python"
+
+    def test_refuses_an_unversioned_base_that_moved_to_another_version(
+        self, root: Path, tmp_path: Path
+    ) -> None:
+        python = self._base(tmp_path / "base", "python3.14")
+        (python.parent / "python3").symlink_to(python)
+        self._configure(root, f"home = {python.parent}\nversion = 3.13.1\n")
+        _relink(root / "bin/python", python.parent / "python3")
+
+        with pytest.raises(RuntimeSupplyError, match="other than its base Python"):
+            locate_launcher(root, str(root / "bin/python"))
+
+    def test_refuses_an_unversioned_python_outside_the_named_home(
+        self, root: Path, tmp_path: Path
+    ) -> None:
+        self._base(tmp_path / "base", "python3")
+        other = self._base(tmp_path / "other", "python3")
+        self._configure(root, f"home = {tmp_path / 'base'}\nversion = 3.13.0\n")
+        _relink(root / "bin/python", other)
+
+        with pytest.raises(RuntimeSupplyError, match="other than its base Python"):
+            locate_launcher(root, str(root / "bin/python"))
+
     @pytest.mark.parametrize("name", ["python3", "optiq"])
     def test_refuses_another_launcher_that_links_to_the_base(
         self, root: Path, name: str
