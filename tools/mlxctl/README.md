@@ -393,6 +393,7 @@ run the commands one at a time.
 
 ```sh
 mlxctl supervisor stop
+git pull
 uv tool install --reinstall ./tools/mlxctl
 mlxctl runtime list
 ```
@@ -423,7 +424,8 @@ first two custom steps, followed by all four tested steps. Every service ends on
 the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
 `mlxctl service edit NAME --runtime optiq-VERSION-custom`.
 
-Then run `mlxctl service start NAME`.
+Then run `mlxctl service start NAME`. If guided setup sent you here, run
+`mlxctl setup` again instead, with the options you used before.
 
 ## Understand the resource model
 
