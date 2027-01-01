@@ -207,6 +207,9 @@ class TestSubprocessRuntimeProbe:
             base_python.touch()
             (root / "bin").mkdir(parents=True)
             (root / "bin/python").symlink_to(base_python)
+            (root / "pyvenv.cfg").write_text(
+                f"home = {directory}\nversion_info = 3.13.0\n"
+            )
             calls = []
 
             def run(argv, **options):

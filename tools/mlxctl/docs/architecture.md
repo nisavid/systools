@@ -93,6 +93,15 @@ and atomically registered. Updates install side by side and switch only after
 referenced Inference Services validate. Rollback keeps the previous
 installation until it is safely pruned.
 
+Each launch checks that the launcher's own path is inside the Runtime
+Installation, then starts that path rather than the file it links to, because
+Python finds an environment's packages from the path it was started as. The one
+link that may leave the installation is `bin/python`, and only to the base Python
+that the environment's `pyvenv.cfg` names. The same check runs before an
+`mlx_lm` or `mlx_vlm` environment is probed for installation or adoption. It
+catches a launcher and a `pyvenv.cfg` that disagree. It does not detect an
+environment where both were changed, and it does not vouch for the base Python.
+
 Launch options are negotiated against the exact installation before process
 creation. An option is never emitted merely because its Runtime Definition
 recognizes the name. OptiQ and the `mlx_lm` installation it delegates to are
