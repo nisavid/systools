@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast, overload
+from typing import Protocol, TypedDict, cast
 
 import tomlkit
 
@@ -24,11 +24,10 @@ from mlxctl.infrastructure.model_supply import (
     ModelRevision,
     ModelSupply,
 )
+from mlxctl.infrastructure.mutation_plan import mutation_plan, plan_fingerprint
+from mlxctl.infrastructure.mutation_plan import plain as _plain
 from mlxctl.infrastructure.runtime_supply import RuntimeCatalogue
 from mlxctl.infrastructure.state_store import OperationalStateStore
-
-if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
 
 
 class OperationPort(Protocol):
@@ -181,7 +180,7 @@ class LocalOperationBackend:
             preview = self._resolved_mutation_preview(request, operation)
         owner_fingerprint = preview.get("plan_fingerprint")
         if not isinstance(owner_fingerprint, str):
-            owner_fingerprint = _plan_fingerprint(preview)
+            owner_fingerprint = plan_fingerprint(preview)
             preview["plan_fingerprint"] = owner_fingerprint
         if request.parameters.get("confirmed") is True:
             supplied = request.parameters.get("plan_fingerprint")
@@ -210,22 +209,17 @@ class LocalOperationBackend:
     ) -> dict[str, object]:
         """Resolve a confirmation-bound plan without crossing a mutation boundary."""
 
-        parameters = {
-            key: _plain(value)
-            for key, value in request.parameters.items()
-            if key not in {"confirmed", "plan_fingerprint"}
-        }
         config = self._config()
         config_revision = (
             self._config_store.load().revision if self._config_store.exists else None
         )
-        resolved: dict[str, object] = {
-            "schema_version": 1,
-            "operation": request.name,
-            "confirmation_required": operation.confirmation,
-            "config_revision": config_revision,
-            "parameters": parameters,
-        }
+        resolved = mutation_plan(
+            request.name,
+            request.parameters,
+            confirmation_required=operation.confirmation,
+            config_revision=config_revision,
+        )
+        parameters = cast(dict[str, object], resolved["parameters"])
         if request.name == "model.install":
             resolve = getattr(self._model_supply, "resolve", None)
             if callable(resolve):
@@ -1416,13 +1410,6 @@ def _result(operation: str, **value: object) -> Mapping[str, object]:
     return {"schema_version": 1, "operation": operation, **value}
 
 
-def _plan_fingerprint(plan: Mapping[str, object]) -> str:
-    canonical = json.dumps(
-        _plain(plan), sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(canonical).hexdigest()
-
-
 def _plain_model_intelligence_report(report: object) -> dict[str, object]:
     resource = _plain(report)
     if not isinstance(resource, Mapping):
@@ -1442,25 +1429,3 @@ def _plain_model_intelligence_report(report: object) -> dict[str, object]:
     result["repository_file_count"] = len(repository_files)
     result["repository_manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
     return result
-
-
-@overload
-def _plain(value: DataclassInstance | Mapping[str, object]) -> dict[str, object]: ...
-
-
-@overload
-def _plain(value: object) -> object: ...
-
-
-def _plain(value: object) -> object:
-    if hasattr(value, "__dataclass_fields__"):
-        return {
-            name: _plain(getattr(value, name)) for name in value.__dataclass_fields__
-        }
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list, frozenset, set)):
-        return [_plain(item) for item in value]
-    if isinstance(value, Path):
-        return str(value)
-    return value
