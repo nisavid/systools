@@ -242,7 +242,12 @@ field. Responses name the service in `model` too.
 
 A request never changes what a server has loaded. The Gateway answers a request
 that sets `adapters`, `adapter`, `adapter_path`, or `draft_model` with a 400
-error. Set an adapter or draft model in the service's launch options instead.
+error. Set a draft model in the service's launch options instead. Adapters depend
+on the runtime:
+
+- **mlx-lm 0.31.3** does not apply an adapter set in the launch options.
+- **OptiQ** applies an adapter set in the launch options when there is exactly
+  one. With two or more, a request through the Gateway cannot pick one.
 
 ```sh
 mlxctl service start assistant
