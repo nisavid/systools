@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
@@ -63,11 +64,14 @@ MODELS = {
     ),
 }
 
-# Runtimes in bundles.json that this test leaves out. They count as untested.
-# mlx_vlm: the locked server crashes on its first image request and the request
-# hangs. The update that fixes it puts mlx_vlm back in MODELS.
-# https://github.com/nisavid/systools/issues/67
-LEFT_OUT = frozenset({"mlx_vlm"})
+# Locks that this test leaves out, which count as untested. The exemption holds
+# for these exact bytes only, so a change to the lock fails the test.
+# mlx_vlm: on the hosted runner its server crashes on the first image request and
+# the request hangs. The update that fixes it puts mlx_vlm back here in MODELS
+# and in the workflow matrix. https://github.com/nisavid/systools/issues/67
+LEFT_OUT = {
+    "mlx_vlm": "b8140beefd3cdf3094f657b5e6419fa6ff63ccfe04b643f14d833eaf5e0dc6c4",
+}
 
 # Two colors, so that a server which drops the image cannot pass by guessing.
 COLORS = {"green": b"\x00\xc8\x00", "blue": b"\x00\x00\xe0"}
@@ -173,8 +177,15 @@ def run(runtime: str, work: Path) -> None:
     work = work.resolve()
     catalogue = RuntimeCatalogue.load_builtin()
     named = {b.runtime for b in catalogue.tested_bundles}
-    if named != set(MODELS) | LEFT_OUT or LEFT_OUT & set(MODELS):
+    if named != set(MODELS) | set(LEFT_OUT) or set(MODELS) & set(LEFT_OUT):
         raise SystemExit("bundles.json and this script name different runtimes")
+    excused = [
+        (b.runtime, sha256(Path(b.lock_path).read_bytes()).hexdigest())
+        for b in catalogue.tested_bundles
+        if b.runtime in LEFT_OUT
+    ]
+    if sorted(excused) != sorted(LEFT_OUT.items()):
+        raise SystemExit("a left-out lock changed: put its runtime back into the test")
     # One bundle per runtime; a second one would otherwise go untested.
     (bundle,) = [b for b in catalogue.tested_bundles if b.runtime == runtime]
     manager = RuntimeManager(

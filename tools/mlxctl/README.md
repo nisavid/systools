@@ -474,7 +474,8 @@ problems that only show on real hardware or with large models.
 
 The workflow leaves out MLX-VLM, so treat that runtime as untested: on the
 hosted runner its locked server crashed on the first image request, and the
-request hung with no error. See
+request hung with no error. `mlxctl` still installs it under the `tested`
+channel until the update that fixes it. See
 [issue 67](https://github.com/nisavid/systools/issues/67).
 
 ## License

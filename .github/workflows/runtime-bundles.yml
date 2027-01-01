@@ -1,8 +1,9 @@
 name: runtime-bundles
 
 # Installs tested runtime locks on Apple silicon and has a model answer.
-# mlx_vlm is left out until its update, because the locked server crashes on its
-# first image request: https://github.com/nisavid/systools/issues/67
+# mlx_vlm is left out until its update, because on the hosted runner its locked
+# server crashes on the first image request:
+# https://github.com/nisavid/systools/issues/67
 on:
   workflow_dispatch:
   pull_request:

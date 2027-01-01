@@ -85,7 +85,9 @@ terminal layout are not protocol contracts.
 Runtime Definitions and mlxctl-tested lock assets ship as package data for
 `mlx_lm`, `mlx_vlm`, and `optiq`. A default Runtime Installation uses an exact
 tested lock for its platform and Python line. A user may request another
-upstream version as a probed `custom` installation.
+upstream version as a probed `custom` installation. The current `mlx_vlm` lock
+has not passed the Apple-silicon runtime test
+([issue 67](https://github.com/nisavid/systools/issues/67)).
 
 Each Runtime Installation is staged in a new uv virtual environment, populated
 with `uv pip sync`, probed for executable identity and semantic capabilities,
