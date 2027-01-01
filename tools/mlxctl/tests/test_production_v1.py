@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import httpx
@@ -32,7 +33,7 @@ from mlxctl.infrastructure.model_supply import (
     CacheInventory,
     ModelSupply,
 )
-from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production import (
     _ActivatingOperationOwner,
     _GatewayMutationGuard,
@@ -53,6 +54,7 @@ from mlxctl.infrastructure.production_host import (
     coherent_client_context,
     configured_model_installations,
     default_sampling,
+    removal_inventory,
     resolve_uv,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
@@ -1051,3 +1053,40 @@ class TestDaemonService:
         await asyncio.wait_for(service.serve(), timeout=1)
 
         assert sum(call[0] == "maintain" for call in routers[0].calls) >= 2
+
+
+def test_removal_lists_only_services_whose_latest_run_is_active(tmp_path) -> None:
+    paths = resolve_paths(home=tmp_path, environment={})
+    paths.prepare()
+    state = OperationalStateStore(paths.state_db)
+    runs = (
+        ("stopped-again", "1", "ready"),
+        ("stopped-again", "1", "stopped"),
+        ("restarted", "1", "ready"),
+        ("restarted", "1", "stopped"),
+        ("restarted", "2", "ready"),
+        ("half-stopped", "1", "stopping"),
+    )
+    for version, (service, run_id, run_state) in enumerate(runs):
+        state.put_snapshot(
+            {
+                "kind": "service_run",
+                "id": f"{service}/{run_id}",
+                "version": version,
+                "service": service,
+                "run_id": run_id,
+                "state": run_state,
+            }
+        )
+
+    inventory = removal_inventory(
+        paths,
+        cast(LaunchdAdapter, _Launchd(running=True)),
+        ConfigStore(paths.config_file, validate_config),
+        cast(
+            ModelSupply, SimpleNamespace(inventory=lambda: CacheInventory((), "", ()))
+        ),
+        tmp_path,
+    )
+
+    assert inventory.running_services == ("half-stopped", "restarted")

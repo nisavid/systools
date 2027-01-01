@@ -384,49 +384,6 @@ class TestSetupV1:
         assert [executed for _shown, executed in runs[1:]] == [changed, changed, []]
         assert all(shown == executed for shown, executed in runs)
 
-    def test_removal_resumes_after_the_steps_it_shows_as_complete(self) -> None:
-        inventory = RemovalInventory(running_services=("coding",), registered=True)
-        first = self.planner.plan_removal(inventory)
-        drained = SetupEvidence.complete(first.steps[0])
-
-        resumed = self.planner.plan_removal(inventory, evidence=(drained,))
-        executed: list[str] = []
-        self.planner.apply_removal(
-            resumed,
-            lambda step: executed.append(step.id) or SetupEvidence.complete(step),
-        )
-
-        assert [step.state for step in resumed.steps] == [
-            StepState.COMPLETE,
-            StepState.READY,
-            StepState.READY,
-        ]
-        assert executed == ["service.stop", "supervisor.unregister"]
-
-    def test_old_removal_records_do_not_skip_a_step_shown_as_due(self) -> None:
-        """Remove A, then B, then A again: A's old records do not count."""
-
-        saved: list[SetupEvidence] = []
-        runs: list[list[str]] = []
-
-        for service in ("coding", "chat", "coding"):
-            plan = self.planner.plan_removal(
-                RemovalInventory(running_services=(service,)), evidence=saved
-            )
-            due = [step.id for step in plan.steps if step.state is StepState.READY]
-            executed: list[str] = []
-            self.planner.apply_removal(
-                plan,
-                lambda step, executed=executed: (
-                    executed.append(step.id) or SetupEvidence.complete(step)
-                ),
-                record=saved.append,
-            )
-            assert executed == due
-            runs.append(executed)
-
-        assert runs == [["service.drain", "service.stop"]] * 3
-
     def test_changed_supervisor_protocol_invalidates_old_activation_evidence(
         self,
     ) -> None:

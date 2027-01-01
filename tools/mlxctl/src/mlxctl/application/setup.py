@@ -395,7 +395,6 @@ class RemovalPlan:
     retained_paths: tuple[str, ...]
     retained_bytes_estimate: int
     retained_settings: tuple[str, ...]
-    evidence: Mapping[str, SetupEvidence] = field(default_factory=dict)
 
 
 StepExecutor = Callable[[PlanStep], SetupEvidence]
@@ -615,9 +614,13 @@ class SetupPlanner:
             tuple(completed[step.id] for step in plan.steps), complete=True
         )
 
-    def plan_removal(
-        self, inventory: RemovalInventory, *, evidence: Sequence[SetupEvidence] = ()
-    ) -> RemovalPlan:
+    def plan_removal(self, inventory: RemovalInventory) -> RemovalPlan:
+        """Plan the removal of what the inventory says is there now.
+
+        What an earlier removal did says nothing about that: setup may have run
+        again since. A finished step drops out because its target is gone.
+        """
+
         specs: list[tuple[str, str, Mapping[str, object]]] = []
         if inventory.running_services:
             specs.extend(
@@ -652,31 +655,23 @@ class SetupPlanner:
                     {"paths": inventory.product_owned_paths},
                 )
             )
-        steps: list[PlanStep] = []
-        counted: dict[str, SetupEvidence] = {}
-        for step_id, title, inputs in specs:
-            fingerprint = _fingerprint(step_id, inputs)
-            prior = counted_evidence(evidence, step_id, fingerprint)
-            if prior is not None:
-                counted[step_id] = prior
-            state = StepState.READY if prior is None else StepState.COMPLETE
-            steps.append(PlanStep(step_id, title, inputs, fingerprint, state))
+        steps = tuple(
+            PlanStep(
+                step_id, title, inputs, _fingerprint(step_id, inputs), StepState.READY
+            )
+            for step_id, title, inputs in specs
+        )
         return RemovalPlan(
-            steps=tuple(steps),
+            steps=steps,
             references=inventory.references,
             freed_bytes_estimate=inventory.product_owned_bytes,
             retained_paths=inventory.shared_cache_paths,
             retained_bytes_estimate=inventory.shared_cache_bytes,
             retained_settings=inventory.unrelated_settings,
-            evidence=counted,
         )
 
     def apply_removal(
-        self,
-        plan: RemovalPlan,
-        execute: StepExecutor,
-        *,
-        record: EvidenceRecorder | None = None,
+        self, plan: RemovalPlan, execute: StepExecutor
     ) -> PlanExecutionResult:
         synthetic = SetupPlan(
             profile_name="removal",
@@ -686,9 +681,8 @@ class SetupPlanner:
             offline=False,
             editable=False,
             confirmation_required=True,
-            evidence=plan.evidence,
         )
-        return self.apply(synthetic, execute, record=record)
+        return self.apply(synthetic, execute)
 
     def _recommend(self, memory_bytes: int, disk_free_bytes: int) -> RecommendedProfile:
         eligible = [

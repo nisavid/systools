@@ -39,13 +39,13 @@ class FakeOwner:
 
 class FakeEvidenceStore:
     def __init__(self):
-        self.items = {"setup": [], "removal": []}
+        self.items = []
 
-    def load(self, scope):
-        return tuple(self.items[scope])
+    def load(self):
+        return tuple(self.items)
 
-    def record(self, scope, evidence):
-        self.items[scope].append(evidence)
+    def record(self, evidence):
+        self.items.append(evidence)
 
 
 class FakeOperationalState:
@@ -273,8 +273,8 @@ class TestSetupOperationPort:
         assert self.verifier.calls[-1][0] == "verify.request"
         assert self.verifier.calls[-1][1]["model"] == "engineering"
         assert {call[1]["service"] for call in self.clients.calls} == {"coding"}
-        assert len(self.evidence.items["setup"]) == 9
-        verification_evidence = self.evidence.items["setup"][-1].detail
+        assert len(self.evidence.items) == 9
+        verification_evidence = self.evidence.items[-1].detail
         assert "mlxctl ready" not in verification_evidence
         assert "response_sha256" in verification_evidence
 
@@ -355,7 +355,7 @@ class TestSetupOperationPort:
                 },
             )
         assert raised.value.code == "setup_interrupted"
-        assert [item.step_id for item in self.evidence.items["setup"]] == [
+        assert [item.step_id for item in self.evidence.items] == [
             "preflight",
             "gateway.configure",
             "supervisor.activate",
@@ -496,6 +496,99 @@ class TestSetupOperationPort:
         assert state_remove[1]["paths"] == self.inventory.product_owned_paths
         assert self.inventory.shared_cache_paths[0] not in state_remove[1]["paths"]
 
+    def _remove(self, port, *, fails=False):
+        preview = port.preview_removal()
+        request = {
+            "confirmed": True,
+            "plan_fingerprint": preview["plan_fingerprint"],
+        }
+        for owner in (self.supervisor, self.clients, self.config):
+            owner.calls.clear()
+        if fails:
+            with pytest.raises(ApplicationError) as raised:
+                port.remove(request)
+            assert raised.value.code == "removal_interrupted"
+        else:
+            assert port.remove(request)["state"] == "complete"
+        calls = self.supervisor.calls + self.clients.calls + self.config.calls
+        return list(step_states(preview)), [name for name, _parameters in calls]
+
+    def _machine_that_fails_to_remove_its_client(self):
+        """Make each removal step change what the next inventory reports."""
+
+        everything = RemovalInventory(
+            running_services=("coding",),
+            registered=True,
+            client_integrations=("codex",),
+            product_owned_paths=("/state",),
+        )
+        self.inventory = everything
+
+        def now(**changes):
+            def handle(_parameters):
+                self.inventory = replace(self.inventory, **changes)
+                return {"ok": True}
+
+            return handle
+
+        def client_remove(_parameters):
+            raise RuntimeError("the client's settings are locked")
+
+        self.supervisor = FakeOwner(
+            {
+                "service.stop": now(running_services=()),
+                "supervisor.unregister": now(registered=False),
+            }
+        )
+        self.clients = FakeOwner({"client.remove": client_remove})
+        self.config = FakeOwner({"state.remove": now(product_owned_paths=())})
+        return everything, now(client_integrations=())
+
+    def test_removal_after_setting_up_again_stops_everything_before_deleting(self):
+        everything, client_removed = self._machine_that_fails_to_remove_its_client()
+        stopping = ["service.drain", "service.stop", "supervisor.unregister"]
+
+        planned, ran = self._remove(self.port(), fails=True)
+        assert planned == [*stopping, "client.remove", "state.remove"]
+        assert ran == [*stopping, "client.remove"]
+
+        self.inventory = everything  # setup ran again
+        self.clients.results["client.remove"] = client_removed
+        planned, ran = self._remove(self.port())
+
+        assert ran == planned == [*stopping, "client.remove", "state.remove"]
+
+    def test_interrupted_removal_finishes_when_it_is_run_again(self):
+        _everything, client_removed = self._machine_that_fails_to_remove_its_client()
+        self._remove(self.port(), fails=True)
+
+        self.clients.results["client.remove"] = client_removed
+        planned, ran = self._remove(self.port())
+
+        assert ran == planned == ["client.remove", "state.remove"]
+        assert self.port().preview_removal()["steps"] == []
+
+    def test_removal_does_not_read_or_write_records_of_earlier_removals(self):
+        state = OperationalStateStore(self.root / "state.sqlite3")
+        for step in self.planner.plan_removal(self.inventory).steps:
+            state.put_snapshot(  # as earlier versions saved them
+                {
+                    "kind": "removal_evidence",
+                    "id": step.id,
+                    "version": step.fingerprint,
+                    "state": "complete",
+                    "detail": "",
+                }
+            )
+        before = state.snapshots()
+
+        planned, ran = self._remove(
+            self.port(evidence=OperationalSetupEvidenceStore(state))
+        )
+
+        assert list(dict.fromkeys(ran)) == planned
+        assert state.snapshots() == before
+
     def test_operational_evidence_adapter_round_trips_content_free_evidence(self):
         state = FakeOperationalState()
         evidence = OperationalSetupEvidenceStore(state)
@@ -505,11 +598,9 @@ class TestSetupOperationPort:
 
         from mlxctl.application.setup import SetupEvidence
 
-        evidence.record(
-            "setup", SetupEvidence.complete(first, json.dumps({"ok": True}))
-        )
+        evidence.record(SetupEvidence.complete(first, json.dumps({"ok": True})))
 
-        restored = evidence.load("setup")
+        restored = evidence.load()
         assert restored[0].step_id == "preflight"
         assert restored[0].fingerprint == first.fingerprint
         assert state.rows[0]["kind"] == "setup_evidence"

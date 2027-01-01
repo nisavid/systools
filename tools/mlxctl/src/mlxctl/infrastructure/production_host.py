@@ -433,16 +433,17 @@ def removal_inventory(
         if config_store.exists
         else validate_config({"schema_version": 1})
     )
+    # Every state a run went through is kept, so only the latest one is current.
+    run_states = {
+        str(item["service"]): item.get("state")
+        for item in OperationalStateStore(paths.state_db).snapshots("service_run")
+        if item.get("service")
+    }
     running = tuple(
         sorted(
-            {
-                str(item.get("service", ""))
-                for item in OperationalStateStore(paths.state_db).snapshots(
-                    "service_run"
-                )
-                if item.get("state") in {"starting", "ready", "unhealthy"}
-                and item.get("service")
-            }
+            service
+            for service, state in run_states.items()
+            if state in {"starting", "ready", "unhealthy", "stopping"}
         )
     )
     owned = tuple(

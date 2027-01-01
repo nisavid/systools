@@ -45,11 +45,11 @@ class OperationOwner(Protocol):
 
 
 class EvidenceStore(Protocol):
-    """Durable, content-free completion evidence for resumable plans."""
+    """Durable, content-free completion evidence for resumable setup."""
 
-    def load(self, scope: str) -> Sequence[SetupEvidence]: ...
+    def load(self) -> Sequence[SetupEvidence]: ...
 
-    def record(self, scope: str, evidence: SetupEvidence) -> object: ...
+    def record(self, evidence: SetupEvidence) -> object: ...
 
 
 class OperationalState(Protocol):
@@ -60,13 +60,16 @@ class OperationalState(Protocol):
     def snapshots(self, kind: str) -> Sequence[Mapping[str, object]]: ...
 
 
+_EVIDENCE_KIND = "setup_evidence"
+
+
 class OperationalSetupEvidenceStore:
     """Persist setup evidence as immutable operational-state snapshots."""
 
     def __init__(self, state: OperationalState) -> None:
         self._state = state
 
-    def load(self, scope: str) -> tuple[SetupEvidence, ...]:
+    def load(self) -> tuple[SetupEvidence, ...]:
         return tuple(
             SetupEvidence(
                 step_id=str(item["id"]),
@@ -75,15 +78,15 @@ class OperationalSetupEvidenceStore:
                 state=StepState(str(item["state"])),
                 detail=str(item.get("detail", "")),
             )
-            for item in self._state.snapshots(_evidence_kind(scope))
+            for item in self._state.snapshots(_EVIDENCE_KIND)
         )
 
-    def record(self, scope: str, evidence: SetupEvidence) -> Mapping[str, object]:
+    def record(self, evidence: SetupEvidence) -> Mapping[str, object]:
         # Snapshots are immutable, and the order they were added in says which is
         # the latest, so a step that runs again needs a version of its own.
         return self._state.put_snapshot(
             {
-                "kind": _evidence_kind(scope),
+                "kind": _EVIDENCE_KIND,
                 "id": evidence.step_id,
                 "version": f"{evidence.fingerprint}#{uuid4().hex}",
                 "fingerprint": evidence.fingerprint,
@@ -170,7 +173,7 @@ class SetupOperationPort:
             execution = self._planner.apply(
                 plan,
                 execute_step,
-                record=lambda item: self._evidence.record("setup", item),
+                record=self._evidence.record,
             )
         except PlanExecutionError as error:
             raise ApplicationError(
@@ -190,10 +193,12 @@ class SetupOperationPort:
         }
 
     def preview_removal(self) -> Mapping[str, object]:
-        return self._removal_preview(self._removal_plan())
+        return self._removal_preview(
+            self._planner.plan_removal(self._removal_inventory())
+        )
 
     def remove(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
-        plan = self._removal_plan()
+        plan = self._planner.plan_removal(self._removal_inventory())
         preview = self._removal_preview(plan)
         if parameters.get("confirmed") is not True or not parameters.get(
             "plan_fingerprint"
@@ -208,16 +213,12 @@ class SetupOperationPort:
             return SetupEvidence.complete(step, _json({"result": result}))
 
         try:
-            execution = self._planner.apply_removal(
-                plan,
-                execute_step,
-                record=self._record_removal_evidence,
-            )
+            execution = self._planner.apply_removal(plan, execute_step)
         except PlanExecutionError as error:
             raise ApplicationError(
                 "removal_interrupted",
                 str(error),
-                next_actions=("review the removal plan and resume",),
+                next_actions=("mlxctl remove",),
             ) from error
         return {
             **preview,
@@ -236,7 +237,7 @@ class SetupOperationPort:
         offline = bool(parameters.get("offline", False))
         try:
             facts = self._preflight(offline)
-            prior = tuple(self._evidence.load("setup"))
+            prior = tuple(self._evidence.load())
             capacity = parameters.get("capacity")
             capacity_name = str(capacity) if capacity is not None else None
             if profile == "expert":
@@ -433,11 +434,6 @@ class SetupOperationPort:
             return result
         raise RuntimeError(f"unsupported setup step: {step.id}")
 
-    def _removal_plan(self) -> RemovalPlan:
-        return self._planner.plan_removal(
-            self._removal_inventory(), evidence=tuple(self._evidence.load("removal"))
-        )
-
     def _removal_preview(self, plan: RemovalPlan) -> Mapping[str, object]:
         identity = _plan_identity(
             plan.steps,
@@ -486,12 +482,6 @@ class SetupOperationPort:
                 "state.remove", {"paths": paths, "confirmed": True}
             )
         raise RuntimeError(f"unsupported removal step: {step.id}")
-
-    def _record_removal_evidence(self, evidence: SetupEvidence) -> None:
-        # The last step removes the product-owned operational database itself.
-        # Reopening it merely to record its own deletion would recreate state.
-        if evidence.step_id != "state.remove":
-            self._evidence.record("removal", evidence)
 
     @staticmethod
     def _assert_plan_identity(
@@ -763,12 +753,6 @@ def _selection_value(selection: ExactSetupSelection) -> Mapping[str, object]:
         "sampling_profiles": selection.sampling_profiles,
         "context_window": selection.context_window,
     }
-
-
-def _evidence_kind(scope: str) -> str:
-    if scope not in {"setup", "removal"}:
-        raise ValueError(f"unknown setup evidence scope: {scope}")
-    return f"{scope}_evidence"
 
 
 def _strings(value: object) -> tuple[str, ...]:
