@@ -119,7 +119,14 @@ class GatewayRuntime:
             self._server = None
             self._thread = None
 
-    def set_route(self, service: str, state: str, endpoint: str | None) -> None:
+    def set_route(
+        self,
+        service: str,
+        state: str,
+        endpoint: str | None,
+        *,
+        launched_model: str | None = None,
+    ) -> None:
         if state not in {"ready", "stopped", "unavailable"}:
             raise ValueError(f"invalid Gateway route state: {state}")
         with self._lock:
@@ -130,6 +137,7 @@ class GatewayRuntime:
                 endpoint=endpoint,
                 model=previous.model if previous else None,
                 runtime=previous.runtime if previous else None,
+                launched_model=launched_model,
             )
 
     def describe_route(self, route: GatewayRoute) -> None:
@@ -141,6 +149,9 @@ class GatewayRuntime:
                 route,
                 state=current.state if current else route.state,
                 endpoint=current.endpoint if current else route.endpoint,
+                launched_model=(
+                    current.launched_model if current else route.launched_model
+                ),
             )
 
     def remove_route(self, service: str) -> None:

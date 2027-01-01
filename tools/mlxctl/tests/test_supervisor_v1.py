@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
+import time
 from dataclasses import dataclass
 
+import httpx
 import pytest
+from starlette.testclient import TestClient
 
 from mlxctl.domain.admission import PressureLevel
 from mlxctl.domain.resources import (
@@ -11,6 +15,8 @@ from mlxctl.domain.resources import (
     ResourceName,
     ServiceRunState,
 )
+from mlxctl.infrastructure.gateway import create_gateway
+from mlxctl.infrastructure.gateway_runtime import GatewayRuntime
 from mlxctl.infrastructure.supervisor_v1 import (
     CapabilityValidationError,
     ManagedProcess,
@@ -54,6 +60,7 @@ class FakeRuntimeSupply:
         self.calls: list[tuple[str, str, int]] = []
         self.error: Exception | None = None
         self.revision = "v1"
+        self.model = "/cache/snapshots/launched"
 
     def prepare_launch(
         self, service: InferenceService, host: str, port: int
@@ -63,6 +70,7 @@ class FakeRuntimeSupply:
             raise self.error
         return PreparedLaunch(
             argv=("/runtime/bin/server", "--port", str(port)),
+            model=self.model,
             environment={
                 "MODEL_ALIAS": str(service.model_alias),
                 "REVISION": self.revision,
@@ -178,7 +186,14 @@ class FakeGateway:
         self.running = True
         self.calls.append("start")
 
-    def set_route(self, service: str, state: str, endpoint: str | None):
+    def set_route(
+        self,
+        service: str,
+        state: str,
+        endpoint: str | None,
+        *,
+        launched_model: str | None = None,
+    ):
         self.routes[service] = (state, endpoint)
         self.calls.append(("route", service, state, endpoint))
 
@@ -236,6 +251,17 @@ class FakeClock:
 
     def sleep(self, seconds: float) -> None:
         self.now += max(1, int(seconds))
+
+
+class _IdleServer:
+    def __init__(self) -> None:
+        self.started = False
+        self.should_exit = False
+
+    def run(self) -> None:
+        self.started = True
+        while not self.should_exit:
+            time.sleep(0.001)
 
 
 class TestSupervisor:
@@ -378,6 +404,7 @@ class TestSupervisor:
         with pytest.raises(CapabilityValidationError, match="exact capabilities: mtp"):
             PreparedLaunch(
                 argv=("/runtime/bin/server",),
+                model="/cache/snapshots/launched",
                 required_capabilities=frozenset({"mtp"}),
                 observed_capabilities=frozenset({"model"}),
             )
@@ -507,6 +534,48 @@ class TestSupervisor:
         assert self.processes.attached == []
         assert process.running
 
+    def test_recovered_run_still_receives_its_launched_model(self) -> None:
+        launched = self.runtime.model
+        self.supervisor.start_service("coding")
+        # Desired state moves on while the first run keeps its launched model.
+        self.runtime.model = "/cache/snapshots/newer"
+        received: list[dict[str, object]] = []
+
+        def runtime_server(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            received.append(body)
+            if body["model"] != launched:
+                return httpx.Response(404, json={"error": "model not found"})
+            return httpx.Response(200, json={"model": body["model"]})
+
+        # A second restart must still find what the first one recovered.
+        for _restart in range(2):
+            gateway = GatewayRuntime(
+                host="127.0.0.1",
+                port=8766,
+                server_factory=lambda app, host, port: _IdleServer(),
+            )
+            supervisor = self._new_supervisor(gateway)
+            recovered = supervisor.start()
+            app = create_gateway(
+                gateway,
+                client_factory=lambda: httpx.AsyncClient(
+                    transport=httpx.MockTransport(runtime_server)
+                ),
+            )
+
+            with TestClient(app) as client:
+                response = client.post(
+                    "/v1/chat/completions", json={"model": "coding", "messages": []}
+                )
+            gateway.stop(1)
+
+            assert [run.service for run in recovered.runs] == ["coding"]
+            assert response.status_code == 200
+            assert response.json() == {"model": "coding"}
+        assert [body["model"] for body in received] == [launched, launched]
+        assert len(self.processes.launched) == 1
+
     def test_critical_pressure_stops_lru_idle_unpinned_but_never_pinned_or_busy(self):
         self.desired.items["pinned"] = _service("pinned", pinned=True)
         self.supervisor.start_service("coding")
@@ -575,12 +644,12 @@ class TestSupervisor:
         assert current.run_id != first.run.run_id
         assert outcome.restarted_services == ("coding",)
 
-    def _new_supervisor(self):
+    def _new_supervisor(self, gateway: GatewayRuntime | None = None):
         candidate = Supervisor(
             desired_state=self.desired,
             runtime_supply=self.runtime,
             state_store=self.store,
-            gateway=self.gateway,
+            gateway=gateway or self.gateway,
             processes=self.processes,
             probe=self.probe,
             memory_pressure=self.pressure,

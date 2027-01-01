@@ -238,7 +238,24 @@ mlxctl service create assistant \
 Run several services by giving each a different service name and route. Their
 runtime processes receive private dynamic upstream ports; clients continue to
 use the one Gateway port and select a route through the request's `model`
-field.
+field. Responses name the service in `model` too.
+
+A request through the Gateway never changes what a server has loaded. The
+Gateway does not forward a request's query string, and it answers a request
+that sets `adapters`, `adapter`, `adapter_path`, or `draft_model` with a 400
+error. Set a draft model in the service's launch options instead. Adapters depend
+on the runtime:
+
+- **mlx-lm 0.31.3** does not apply an adapter set in the launch options.
+- **mlx-vlm 0.6.4** applies an adapter set in the launch options.
+- **OptiQ** applies an adapter set in the launch options when there is exactly
+  one. With two or more, a request through the Gateway cannot pick one.
+
+To use several adapters with OptiQ, set up one service for each. Send chat
+requests to such a service, not Responses requests, which do not get the
+adapter applied for them. OptiQ also does not apply adapters when it streams
+experts, so set `stream_experts` to `false` for a service with an adapter;
+the model then has to fit in memory.
 
 ```sh
 mlxctl service start assistant
@@ -346,6 +363,74 @@ mlxctl operation list        # physical install/update operation history
 Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
+
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
+keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
+```
+
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`.
+
+### Requests that fail while the service is ready
+
+mlxctl versions before this fix sent the service's name to the runtime server as
+the model. `mlx_lm` and `mlx_vlm` services then answer requests with an error,
+and so do OptiQ services that set `allow_model_switch` or `models_dir`.
+
+Stop the running Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop` asks you to confirm, so run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl service start NAME
+```
+
+Start each service you use. Your services, their settings, and your client
+configuration stay as they are.
+
+If a request reports `launched_model_unknown`, its Service Run was started by an
+older mlxctl. Run `mlxctl service stop NAME`, then `mlxctl service start NAME`.
 
 ## Understand the resource model
 

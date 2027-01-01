@@ -91,7 +91,8 @@ resume or cancellation semantics that an owner cannot guarantee.
 The Gateway binds to a literal loopback address, defaulting to
 `127.0.0.1:8766`, and exposes OpenAI-compatible routes below `/v1`. Each
 Inference Service process binds to a private dynamic loopback port. The public
-request `model` field selects the stable service route.
+request `model` field selects the stable service route. The Gateway sends the
+runtime the model it was launched with and names the service in responses.
 
 Several services may run concurrently. The Gateway does not start a stopped
 service in response to traffic. Runtime processes are launched from exact

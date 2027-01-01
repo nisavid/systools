@@ -424,11 +424,19 @@ class RuntimeManager:
         stage = root / f".{installation_id}.staging-{staging_token}"
         if stage.exists():
             raise FileExistsError(f"runtime staging path already exists: {stage}")
+        created = stage
         try:
-            self._runner.run(("uv", "venv", "--python", python, str(stage)))
+            # The environment is built in staging and renamed, so its console
+            # scripts must not point at the staging path.
+            self._runner.run(
+                ("uv", "venv", "--relocatable", "--python", python, str(stage))
+            )
             self._runner.run(install_argv(stage))
-            result = self._probe.probe(definition, stage)
-            installation = self._installation(
+            stage.replace(final)
+            created = final
+            # Probe where the runtime will run from, not where it was built.
+            result = self._probe.probe(definition, final)
+            return self._installation(
                 installation_id=installation_id,
                 runtime=runtime,
                 expected_version=expected_version,
@@ -437,11 +445,9 @@ class RuntimeManager:
                 root=final,
                 result=result,
             )
-            stage.replace(final)
-            return installation
-        except Exception:
-            if stage.exists():
-                shutil.rmtree(stage)
+        except BaseException:
+            if created.exists():
+                shutil.rmtree(created)
             raise
 
     def _installation(

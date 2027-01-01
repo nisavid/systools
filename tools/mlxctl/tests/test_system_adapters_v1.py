@@ -56,10 +56,12 @@ def _config(
         {"model", "host", "port", "kv_config", "mtp"}
     ),
     trust_remote_code: bool = False,
+    model_option: str | None = None,
 ):
     launcher = ", ".join(f'"{item}"' for item in runtime_launcher)
     capabilities = ", ".join(f'"{item}"' for item in sorted(runtime_capabilities))
     remote_code = "trust_remote_code = true" if trust_remote_code else ""
+    model = f'model = "{model_option}"' if model_option is not None else ""
     return validate_config(
         tomlkit.parse(
             f"""
@@ -89,6 +91,7 @@ route = "{service_name}"
 kv_config = "kv_config.json"
 mtp = true
 {remote_code}
+{model}
 """
         )
     )
@@ -531,6 +534,7 @@ class TestExactRuntimeLaunchSupply:
                 str((model.snapshot_path / "kv_config.json").resolve()),
                 "--mtp",
             )
+            assert prepared.model == str(model.snapshot_path.resolve())
             assert prepared.environment == {
                 "METAL_DEVICE_WRAPPER_TYPE": "1",
                 "MLXCTL_SERVICE_NAME": "coding",
@@ -539,6 +543,33 @@ class TestExactRuntimeLaunchSupply:
             assert prepared.required_capabilities == frozenset(
                 {"model", "host", "port", "kv_config", "mtp"}
             )
+
+    def test_model_option_is_the_launched_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime, model = self._physical_supply(root)
+            config = _config(
+                runtime_root=runtime.root,
+                runtime_launcher=runtime.launcher,
+                runtime_capabilities=runtime.capabilities,
+                model_option="/models/other",
+            )
+            supply = ExactRuntimeLaunchSupply(
+                load_config=lambda: config,
+                runtime_installations={runtime.installation_id: runtime},
+                model_installations={"qwen-exact": model},
+                launch_builder=RuntimeLaunchBuilder(RuntimeCatalogue.load_builtin()),
+                model_security=_AllowingModelSecurity(),
+                model_verifier=_verified_model,
+            )
+
+            prepared = supply.prepare_launch(
+                config.services["coding"], "127.0.0.1", 49152
+            )
+
+            assert prepared.argv.count("--model") == 1
+            launched = prepared.argv[prepared.argv.index("--model") + 1]
+            assert prepared.model == launched == "/models/other"
 
     def test_launch_accepts_hugging_face_blob_symlink_without_allowing_escape(self):
         with tempfile.TemporaryDirectory() as directory:
