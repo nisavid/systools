@@ -495,6 +495,31 @@ class TestSetupOperationPort:
         assert calls.count("service.start") == starts
         assert self.verifier.calls == []
 
+    @pytest.mark.parametrize("state", ["starting", "ready", "unhealthy"])
+    @pytest.mark.parametrize(
+        ("unusable", "code"),
+        [
+            ("model", "model_unusable"),
+            ("runtime", "runtime_unusable"),
+            ("", "setup_interrupted"),
+        ],
+    )
+    def test_setup_stops_at_once_when_the_launch_cannot_be_prepared(
+        self, state, unusable, code
+    ):
+        problem = {"reason": "the real reason", "unusable": unusable}
+        result = {**started(state, None), "launch_problem": problem}
+        self.supervisor = FakeOwner({"service.start": result})
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError, match="the real reason") as raised:
+            run()
+
+        assert raised.value.code == code
+        calls = [name for name, _parameters in self.supervisor.calls]
+        assert calls.count("service.start") == 1
+        assert self.verifier.calls == []
+
     def test_interrupted_setup_says_how_to_continue(self):
         self.model = FakeOwner(fail="model.install")
         _preview, run = self._run()
@@ -844,6 +869,18 @@ class TestSetupOperationPort:
         assert [(item["kind"], item["id"], item["state"]) for item in added] == [
             ("setup_evidence", "supervisor.activate", "ready"),
             ("setup_evidence", "client.configure", "ready"),
+            *(
+                ("setup_evidence", step, "ready")
+                for step in (
+                    "gateway.configure",
+                    "supervisor.activate",
+                    "runtime.install",
+                    "model.install",
+                    "model.trust",
+                    "service.configure",
+                    "client.configure",
+                )
+            ),
         ]
 
     def test_operational_evidence_adapter_round_trips_content_free_evidence(self):

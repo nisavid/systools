@@ -374,8 +374,10 @@ Keep your configuration and state files: setup continues from them, and it
 restarts the Supervisor if it is running. Review the new plan before you confirm
 it. If you used options such as `--capacity` the first time, use them again.
 
-If setup says that a registered Runtime Installation cannot be used, follow the
-next section, and then run `mlxctl setup` again.
+If setup stops and lists commands, run them in order, one at a time. For example,
+it lists `mlxctl model repair` when model files are missing, and
+`mlxctl supervisor stop` when nothing answers at the Gateway address. If it says
+that a Runtime Installation cannot be used, the next section explains the commands.
 
 ### An OptiQ service that cannot start
 

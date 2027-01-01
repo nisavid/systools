@@ -662,6 +662,56 @@ def test_setup_fails_when_only_the_earlier_configuration_runs(mac: Mac) -> None:
     assert mac.requests == 2
 
 
+def run_repairs(mac: Mac, commands: Sequence[str]) -> None:
+    for command in commands:
+        _mlxctl, group, action, *words = command.split()
+        parameters: dict[str, object] = {}
+        if words and not words[0].startswith("--"):
+            parameters["resource"] = words.pop(0)
+        for name, value in zip(words[::2], words[1::2], strict=True):
+            parameters[name.removeprefix("--")] = value
+        mac.confirm(mac.preview(f"{group}.{action}", **parameters), **parameters)
+        if (group, action) == ("supervisor", "stop"):
+            mac.stop_daemon()  # waits for it to exit
+
+
+@pytest.mark.parametrize(
+    ("damage", "code", "reason"),
+    [
+        (
+            lambda mac: shutil.rmtree(mac.home / "hub"),
+            "model_unusable",
+            f"model installation '{SERVICE}-70a3aa32c7fe' is unavailable",
+        ),
+        (
+            lambda mac: (mac.paths.runtime_dir / BUNDLE / "bin/optiq").unlink(),
+            "runtime_unusable",
+            "runtime launcher is not inside the exact installation: ",
+        ),
+    ],
+    ids=["model", "runtime"],
+)
+def test_setup_says_why_a_running_service_could_not_be_started_again(
+    mac: Mac, damage: Callable[[Mac], object], code: str, reason: str
+) -> None:
+    mac.setup()
+    damage(mac)
+
+    with pytest.raises(ApplicationError) as raised:
+        mac.setup()
+
+    assert raised.value.code == code
+    assert reason in raised.value.message
+    assert "earlier configuration" not in raised.value.message
+    assert mac.requests == 1
+
+    *repairs, again = raised.value.next_actions
+    assert again == "mlxctl setup"
+    run_repairs(mac, repairs)
+    assert mac.setup()["state"] == "complete"
+    assert mac.requests == 2
+
+
 def test_step_that_failed_partway_runs_again_for_the_first_choice(mac: Mac) -> None:
     mac.setup()
     codex = mac.home / ".codex/config.toml"
@@ -748,6 +798,29 @@ def test_changed_endpoint_answers_requests_when_setup_finishes(mac: Mac) -> None
     assert mac.requests == 2
     with pytest.raises(ConnectionRefusedError):
         socket.create_connection(("127.0.0.1", earlier), timeout=5)
+
+
+def test_setup_recovers_when_the_gateway_still_uses_another_port(mac: Mac) -> None:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        mac.upstream_port = upstream.server_port
+        mac.setup()
+        text = mac.paths.config_file.read_text()
+        edited = text.replace(f"port = {mac.port}", f"port = {free_port()}")
+        mac.paths.config_file.write_text(edited)
+        run_repairs(mac, ["mlxctl supervisor stop", "mlxctl supervisor start"])
+        mac.paths.config_file.write_text(text)
+
+        with pytest.raises(ApplicationError, match="Connection refused") as raised:
+            mac.setup()
+
+        assert "verify.request" in raised.value.message
+        assert "`mlxctl supervisor stop`" in raised.value.message
+        *repairs, again = raised.value.next_actions
+        assert (repairs, again) == (["mlxctl supervisor stop"], "mlxctl setup")
+        run_repairs(mac, repairs)
+        assert mac.setup()["state"] == "complete"
+        upstream.shutdown()
 
 
 def test_returning_to_the_first_choice_runs_what_the_plan_shows(mac: Mac) -> None:
@@ -882,15 +955,9 @@ def test_registered_runtime_that_cannot_be_used_stops_with_repair_commands(
     assert mac.runtime_downloads == 1
     assert mac.model_downloads == 0
 
-    stop, *repairs, again = raised.value.next_actions
-    assert (stop, again) == ("mlxctl supervisor stop", "mlxctl setup")
-    mac.stop_daemon()
-    for command in repairs:
-        _mlxctl, group, action, runtime, *options = command.split()
-        choices = dict(zip(options[::2], options[1::2], strict=True))
-        parameters = {name.removeprefix("--"): value for name, value in choices.items()}
-        parameters["resource"] = runtime
-        mac.confirm(mac.preview(f"{group}.{action}", **parameters), **parameters)
+    *repairs, again = raised.value.next_actions
+    assert (repairs[0], again) == ("mlxctl supervisor stop", "mlxctl setup")
+    run_repairs(mac, repairs)
     assert mac.setup()["state"] == "complete"
     assert list(mac.config["runtimes"]) == [BUNDLE]
 
@@ -936,8 +1003,16 @@ REMOVAL = [
 ]
 
 
-@pytest.mark.parametrize("step", ["client.remove", "state.remove"])
-def test_setup_restores_what_an_interrupted_removal_undid(mac: Mac, step: str) -> None:
+@pytest.mark.parametrize(
+    ("step", "due"),
+    [
+        ("client.remove", ["supervisor.activate", "client.configure", *ALWAYS]),
+        ("state.remove", STEPS[1:]),
+    ],
+)
+def test_setup_restores_what_an_interrupted_removal_undid(
+    mac: Mac, step: str, due: list[str]
+) -> None:
     mac.setup()
     clients = mac.config["clients"]
     codex = mac.home / ".codex/config.toml"
@@ -949,13 +1024,44 @@ def test_setup_restores_what_an_interrupted_removal_undid(mac: Mac, step: str) -
     assert not mac.registered
 
     preview = mac.preview()
-    assert ready(preview) == ["supervisor.activate", "client.configure", *ALWAYS]
+    assert ready(preview) == due
     assert mac.confirm(preview)["state"] == "complete"
 
     assert mac.registered
     assert (len(mac.launches), mac.requests) == (2, 2)
     assert mac.config["clients"] == clients
     assert codex.read_text() == configured
+
+
+@pytest.mark.parametrize("folder", ["state_dir", "data_dir"])
+def test_setup_restores_what_a_partial_deletion_removed(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    mac.setup()
+    configured = mac.config
+    removal = mac.preview("remove")
+    kept = getattr(mac.paths, folder)
+    rmtree = shutil.rmtree
+
+    def fail_at_folder(path, *arguments, **options):
+        if Path(path) == kept:
+            raise OSError("the folder is in use")
+        rmtree(path, *arguments, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(production_host.shutil, "rmtree", fail_at_folder)
+        with pytest.raises(ApplicationError, match="the folder is in use"):
+            mac.confirm(removal)
+    assert not mac.paths.config_file.exists()
+    assert kept.exists()
+
+    preview = mac.preview()
+    due = STEPS if folder == "data_dir" else STEPS[1:]  # all evidence is gone
+    assert ready(preview) == due
+    assert mac.confirm(preview)["state"] == "complete"
+
+    assert mac.config == configured
+    assert (mac.runtime_downloads, mac.model_downloads, mac.requests) == (1, 1, 2)
 
 
 @pytest.fixture

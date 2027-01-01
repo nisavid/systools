@@ -178,23 +178,30 @@ class GatewayVerificationPort:
         if operation != "verify.request":
             raise ApplicationError("operation_unavailable", operation)
         endpoint = str(parameters["endpoint"]).rstrip("/")
-        response = httpx.post(
-            endpoint + "/chat/completions",
-            json={
-                "model": str(parameters["model"]),
-                "messages": [{"role": "user", "content": str(parameters["request"])}],
-                "temperature": 0,
-                "max_tokens": 16,
-            },
-            headers=(
-                {"authorization": self._credential.authorization_header()}
-                if self._credential is not None
-                else None
-            ),
-            timeout=120.0,
-            follow_redirects=False,
-            trust_env=False,
-        )
+        try:
+            response = httpx.post(
+                endpoint + "/chat/completions",
+                json={
+                    "model": str(parameters["model"]),
+                    "messages": [
+                        {"role": "user", "content": str(parameters["request"])}
+                    ],
+                    "temperature": 0,
+                    "max_tokens": 16,
+                },
+                headers=(
+                    {"authorization": self._credential.authorization_header()}
+                    if self._credential is not None
+                    else None
+                ),
+                timeout=120.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        except httpx.ConnectError as error:
+            raise ApplicationError(
+                "gateway_unreachable", f"nothing answers at {endpoint} ({error})"
+            ) from error
         response.raise_for_status()
         payload = response.json()
         try:

@@ -9,7 +9,8 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Protocol
@@ -366,6 +367,17 @@ class ModelSecurityPort(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+@contextmanager
+def _checking(installation: str) -> Generator[None, None, None]:
+    """Say which installation a failed check is about."""
+
+    try:
+        yield
+    except CapabilityValidationError as error:
+        error.unusable = installation
+        raise
+
+
 class ExactRuntimeLaunchSupply:
     """Build a launch from exact configured runtime and cached model identities."""
 
@@ -408,11 +420,13 @@ class ExactRuntimeLaunchSupply:
         runtime = self._current(self._runtime_installations).get(
             service.runtime_installation
         )
-        if configured_runtime is None or runtime is None:
-            raise CapabilityValidationError(
-                f"runtime installation '{service.runtime_installation}' is unavailable"
-            )
-        self._validate_runtime(configured_runtime, runtime)
+        with _checking("runtime"):
+            if configured_runtime is None or runtime is None:
+                raise CapabilityValidationError(
+                    f"runtime installation '{service.runtime_installation}' is "
+                    "unavailable"
+                )
+            self._validate_runtime(configured_runtime, runtime)
 
         alias = config.aliases.get(str(service.model_alias))
         if alias is None:
@@ -421,25 +435,26 @@ class ExactRuntimeLaunchSupply:
             )
         configured_model = config.models.get(alias.installation_name)
         model = self._current(self._model_installations).get(alias.installation_name)
-        if configured_model is None or model is None:
-            raise CapabilityValidationError(
-                f"model installation '{alias.installation_name}' is unavailable"
-            )
-        snapshot = self._validate_model(configured_model, model)
-        try:
-            assessment = self._model_security.require(
-                configured_model.revision.repository,
-                configured_model.revision.revision,
-            )
-            assessment = self._model_security.record_cached_verification(
-                configured_model.revision.repository,
-                configured_model.revision.revision,
-                self._model_verifier(model),
-            )
-        except Exception as error:
-            raise CapabilityValidationError(
-                "model launch security gate rejected the exact Model Revision"
-            ) from error
+        with _checking("model"):
+            if configured_model is None or model is None:
+                raise CapabilityValidationError(
+                    f"model installation '{alias.installation_name}' is unavailable"
+                )
+            snapshot = self._validate_model(configured_model, model)
+            try:
+                assessment = self._model_security.require(
+                    configured_model.revision.repository,
+                    configured_model.revision.revision,
+                )
+                assessment = self._model_security.record_cached_verification(
+                    configured_model.revision.repository,
+                    configured_model.revision.revision,
+                    self._model_verifier(model),
+                )
+            except Exception as error:
+                raise CapabilityValidationError(
+                    "model launch security gate rejected the exact Model Revision"
+                ) from error
         options = self._resolve_model_artifacts(dict(service.options), snapshot)
         self._require_remote_code_grant(
             options,

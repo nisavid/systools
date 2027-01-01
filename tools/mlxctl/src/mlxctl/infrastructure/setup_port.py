@@ -468,6 +468,14 @@ class SetupOperationPort:
             run = result.get("run")
             state = run.get("state") if isinstance(run, Mapping) else None
             matches = result.get("matches_configuration")
+            problem = result.get("launch_problem")
+            if isinstance(problem, Mapping):
+                unusable = problem.get("unusable")
+                raise ApplicationError(
+                    f"{unusable}_unusable" if unusable else "launch_unavailable",
+                    f"Inference Service {service!r} runs, but it could not be started "
+                    f"again: {problem.get('reason')}",
+                )
             if state == "ready" and matches is True:
                 return result
             if state not in {"ready", "starting"} or matches is None:
@@ -792,9 +800,9 @@ def _setup_failure(
         custom = f"{selection.runtime_name}-{version}-custom"
         return ApplicationError(
             code,
-            f"{cause}. Replace it with the commands below, one at a time, and then "
-            'run setup again. "An OptiQ service that cannot start" in the mlxctl '
-            "README explains them.",
+            f"{cause}. Replace the Runtime Installation with the commands below, one "
+            'at a time, and then run setup again. "An OptiQ service that cannot '
+            'start" in the mlxctl README explains them.',
             next_actions=(
                 "mlxctl supervisor stop",
                 f"mlxctl runtime update {runtime_id} --channel custom --version {version}",
@@ -803,6 +811,24 @@ def _setup_failure(
                 f"mlxctl runtime remove {custom}",
                 "mlxctl setup",
             ),
+        )
+    if code == "model_unusable":
+        return ApplicationError(
+            code,
+            f"{cause}. Repair the Model Installation with the first command below, "
+            "and then run the same setup command again.",
+            next_actions=(
+                f"mlxctl model repair {selection.model_alias}",
+                "mlxctl setup",
+            ),
+        )
+    if code == "gateway_unreachable":
+        return ApplicationError(
+            code,
+            f"Setup stopped at {error}. The Supervisor may still run with another "
+            "Gateway address. Stop it with `mlxctl supervisor stop`, and then run the "
+            "same setup command again, which starts it.",
+            next_actions=("mlxctl supervisor stop", "mlxctl setup"),
         )
     return ApplicationError(
         "setup_interrupted",

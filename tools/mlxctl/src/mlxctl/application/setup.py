@@ -28,10 +28,19 @@ SUPERVISOR_SETUP_PROTOCOL = 3
 # setup runs them. Starting a service that runs already changes nothing.
 _ALWAYS_RUN = frozenset({"service.start", "verify.request"})
 
-# The setup step whose result each removal step undoes.
+# The setup steps whose results each removal step undoes.
 _UNDONE_BY = {
-    "client.remove": "client.configure",
-    "supervisor.unregister": "supervisor.activate",
+    "client.remove": ("client.configure",),
+    "supervisor.unregister": ("supervisor.activate",),
+    "state.remove": (
+        "gateway.configure",
+        "supervisor.activate",
+        "runtime.install",
+        "model.install",
+        "model.trust",
+        "service.configure",
+        "client.configure",
+    ),
 }
 
 
@@ -782,8 +791,8 @@ class SetupPlanner:
         """Run every removal step, and make the setup steps it undoes due again."""
 
         def undo(step: PlanStep) -> SetupEvidence:
-            if step.id in _UNDONE_BY:
-                record(SetupEvidence.due(_UNDONE_BY[step.id]))
+            for undone in _UNDONE_BY.get(step.id, ()):
+                record(SetupEvidence.due(undone))
             return execute(step)
 
         synthetic = SetupPlan(

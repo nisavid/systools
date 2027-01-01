@@ -13,6 +13,7 @@ from mlxctl.domain.resources import (
 )
 from mlxctl.infrastructure.supervisor_v1 import (
     CapabilityValidationError,
+    LaunchProblem,
     ManagedProcess,
     PreparedLaunch,
     ProcessIdentity,
@@ -501,6 +502,11 @@ class TestSupervisor:
         assert self.processes.attached == [1234]
         found = self.supervisor.start_service("coding")
         assert (found.run.run_id, found.matches_configuration) == ("run-old", None)
+        assert found.launch_problem is None
+        self.runtime.error = CapabilityValidationError("the model is unavailable")
+        problem = self.supervisor.start_service("coding").launch_problem
+        assert problem == LaunchProblem("the model is unavailable")
+        self.runtime.error = None
 
         self.processes.attached.clear()
         self.probe.identities[1234] = ProcessIdentity(1234, "reused-pid")
@@ -521,6 +527,21 @@ class TestSupervisor:
             False,
         ]
         assert changed.run == same.run == first.run
+
+    def test_start_says_why_the_current_launch_of_a_live_run_is_unknown(self):
+        first = self.supervisor.start_service("coding")
+        error = CapabilityValidationError("the model is unavailable")
+        error.unusable = "model"
+        error.__cause__ = OSError("no such folder")
+        self.runtime.error = error
+
+        found = self.supervisor.start_service("coding")
+
+        assert (found.run, found.matches_configuration) == (first.run, None)
+        assert found.launch_problem == LaunchProblem(
+            "the model is unavailable: no such folder", "model"
+        )
+        assert self.supervisor.maintain().restarted_services == ()
 
     def test_critical_pressure_stops_lru_idle_unpinned_but_never_pinned_or_busy(self):
         self.desired.items["pinned"] = _service("pinned", pinned=True)
