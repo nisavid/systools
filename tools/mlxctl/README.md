@@ -451,15 +451,18 @@ its folders is under `Stays`, with the reason:
   the install was cut off at the very end, the folder already has its final name
   but no ownership marker yet. It stays, as does any other folder in `runtimes/`
   without a valid marker, because mlxctl cannot tell that it made it.
-- If you adopted a model or runtime that a later removal could take for mlxctl's
-  own, `config.toml` stays too, because only that file says that you adopted it.
-  That covers anything in a folder named `runtimes` or in an installation that
-  mlxctl made, also outside the folders that mlxctl uses now. Delete the file
-  yourself once you no longer need the adopted folder.
-- Before mlxctl deletes an item, it renames it to check it once more. If removal is
-  cut off at that moment, a name such as `.config.toml.mlxctl-removing-` with 32
-  more characters is left. mlxctl never deletes that. The plan says what it was
-  named before, so you can rename it back or delete it.
+- If you adopted a model or runtime, `config.toml` stays, because only that file
+  says that you adopted it. Without it, a later removal could delete an adopted
+  folder as mlxctl's own. To let the file go, first move the adopted folders that
+  you want to keep out of mlxctl's folders. Then run `mlxctl model uninstall` or
+  `mlxctl runtime remove` for what you adopted, and `mlxctl remove` again, or
+  delete the file yourself.
+- Before mlxctl deletes a file or a finished installation, it renames it to check
+  it once more. An install that was cut off is not renamed. If removal is cut off
+  at that moment, or cannot give a file its name back, a name such as
+  `.config.toml.mlxctl-removing-` with 32 more characters is left. mlxctl never
+  deletes that. The plan says what it was named before, so you can rename it back or
+  delete it.
 - mlxctl set its folders to mode `0700`, so only you can open them, and did not
   record the earlier mode. If a folder that stays should be open to others, change
   its mode with `chmod`.
@@ -469,7 +472,8 @@ If `config.toml` is not a valid mlxctl configuration, for example because
 nothing. The message names the file, what is wrong with it, and the setting that
 points there. mlxctl also refuses to open a `state.sqlite3` that it did not make. If
 another process has locked the database, mlxctl says that it is in use. Try again
-in a moment.
+in a moment. If you may not write to the database or its folder, the message says
+so.
 
 mlxctl deletes its state only when the process of every recorded Service Run is
 gone. If a process outlived the Supervisor, or the Supervisor could not stop it,

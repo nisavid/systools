@@ -92,8 +92,12 @@ What removal deletes in the folders:
   Any other folder there stays.
 - Just before it deletes a file or a finished installation, removal renames it to
   `.<name>.mlxctl-removing-<32 hexadecimal digits>` and checks that it is still the
-  one that was listed. If not, it gets its name back. An entry with such a name
-  from an interrupted removal always stays, and `stays` gives its earlier name.
+  one that was checked. The configuration, database, token, and lock file must also
+  have the same size and modification time. If not, the entry gets its name back.
+  Where that is not possible, for example for a file on a file system without hard
+  links, removal fails, and the message has both paths. An entry with such a name
+  always stays, and `stays` gives its earlier name. An unfinished installation is
+  not renamed.
 - If an item cannot be deleted, removal fails. The message has the full path of the
   item, and of what is left of an installation. A rerun finishes the job.
 - Logs are deleted by name: `supervisor.log`, `<service>.log` for each service that
@@ -101,10 +105,9 @@ What removal deletes in the folders:
   folder, that includes a file of the same name from another program.
 - The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
   and everything in the `kept` list stay, even inside one of the folders. If
-  a later removal could delete an adopted path as its own, `config.toml` stays
-  too, because only it says that the path is adopted. That is so if the path is,
-  is in, or directly holds a folder named `runtimes`, or is in an installation with
-  a valid marker or in an unfinished one, also outside the current folders.
+  `config.toml` has an adopted model or runtime, wherever it is, the file stays
+  too, because only it says that the path is adopted. It goes once nothing in it is
+  adopted.
 - If `config.toml` is not a valid mlxctl configuration, removal fails with
   `invalid_config` and deletes nothing. The message names the file, the problem,
   and the environment variable that sets its folder.
@@ -112,8 +115,10 @@ What removal deletes in the folders:
   mlxctl's own, with `foreign_database`. It checks this before it makes a folder or
   sets a mode. If tables were added to mlxctl's own, mlxctl works, but removal
   leaves the database.
-- If another process has locked the database for more than 10 seconds, a command
-  fails with `database_busy`, which says nothing about whose database it is.
+- If another process has locked the database, a command fails with `database_busy`,
+  at once or after up to about 10 seconds. If mlxctl may not read or write the
+  database or its folder, the code is `database_permissions`. Neither says whose
+  database it is.
 
 The plan's `removes` list has an entry for each folder, with the path and size of
 each item. Its `stays` list has an entry for each folder and reason, with `count`,
