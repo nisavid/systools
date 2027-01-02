@@ -689,7 +689,7 @@ MODEL_IS_MISSING = f"model installation '{SERVICE}-70a3aa32c7fe' is unavailable"
         (
             lambda mac: (mac.paths.runtime_dir / BUNDLE / "bin/optiq").unlink(),
             "runtime_unusable",
-            "runtime launcher is not inside the exact installation: ",
+            "runtime launcher is missing or is a broken link",
         ),
     ],
     ids=["model", "cache-folder", "runtime"],

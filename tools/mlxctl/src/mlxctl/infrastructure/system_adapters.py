@@ -31,7 +31,11 @@ from mlxctl.infrastructure.model_supply import (
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeInstallation as SuppliedRuntimeInstallation,
 )
-from mlxctl.infrastructure.runtime_supply import RuntimeLaunchBuilder
+from mlxctl.infrastructure.runtime_supply import (
+    RuntimeLaunchBuilder,
+    RuntimeSupplyError,
+    locate_launcher,
+)
 from mlxctl.infrastructure.supervisor_v1 import (
     CapabilityValidationError,
     ManagedProcess,
@@ -503,20 +507,20 @@ class ExactRuntimeLaunchSupply:
             raise CapabilityValidationError("runtime bundle identity mismatch")
         try:
             root = runtime.root.expanduser().resolve(strict=True)
-            launcher = Path(runtime.launcher[0]).expanduser().resolve(strict=True)
             configured_root = Path(configured.root).expanduser().resolve(strict=True)
-            configured_launcher = (
-                str(Path(configured.launcher[0]).expanduser().resolve(strict=True)),
-                *configured.launcher[1:],
-            )
-            launcher.relative_to(root)
-        except (FileNotFoundError, IndexError, ValueError) as error:
-            raise CapabilityValidationError(
-                "runtime launcher is not inside the exact installation"
-            ) from error
+        except FileNotFoundError as error:
+            raise CapabilityValidationError("runtime root is missing") from error
         if configured_root != root:
             raise CapabilityValidationError("runtime root evidence mismatch")
-        if configured_launcher != (str(launcher), *runtime.launcher[1:]):
+        try:
+            launcher = locate_launcher(root, runtime.launcher[0])
+            configured_launcher = locate_launcher(root, configured.launcher[0])
+        except RuntimeSupplyError as error:
+            raise CapabilityValidationError(str(error)) from error
+        if (configured_launcher, *configured.launcher[1:]) != (
+            launcher,
+            *runtime.launcher[1:],
+        ):
             raise CapabilityValidationError("runtime launcher evidence mismatch")
         if not launcher.is_file() or not os.access(launcher, os.X_OK):
             raise CapabilityValidationError("runtime launcher is not executable")
