@@ -476,7 +476,9 @@ def _checked(
     """Check an entry, and say which state of its content the answer is about.
 
     Reading a database can make SQLite write to it, so a file that changed meanwhile
-    is checked again.
+    is checked again. mlxd may also keep writing to it while the plan is made. Then
+    the answer is about the state before the last check. Deletion compares that with
+    the file, and leaves a file that still changes.
     """
 
     assert rule.check is not None
@@ -488,8 +490,8 @@ def _checked(
         problem = rule.check(path)
         status = path.lstat()
         if problem is not None or Written.of(status) == before:
-            return problem, before
-    return "It changed while mlxctl checked it. Run `mlxctl remove` again.", None
+            break
+    return problem, before
 
 
 class OwnedFiles:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -895,6 +897,41 @@ def test_what_a_crash_left_under_a_temporary_name_stays_and_is_explained(
     reason, shown = stays(files)[str(target.parent)]
     assert shown == (left,)
     assert f"named {target.name} before" in reason
+
+
+def test_a_file_that_keeps_changing_is_listed_but_not_deleted(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mlxd can write the database again and again while the plan is made."""
+
+    fill(paths)
+    files = owned(paths)
+    before = files.listing().lasting()
+    check = owned_files._database_problem
+    checks = itertools.count(1)
+
+    def check_while_mlxd_writes(path: Path) -> str | None:
+        problem = check(path)
+        os.utime(path, ns=(0, next(checks) * 10**9))
+        return problem
+
+    rules = tuple(
+        replace(rule, check=check_while_mlxd_writes) if rule.check is check else rule
+        for rule in owned_files._RULES
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(owned_files, "_RULES", rules)
+        files = owned(paths)
+        listing = files.listing()
+        assert listing.lasting() == before
+        assert listing.stays == ()
+        (database,) = [item for item in listing.items if item.path == paths.state_db]
+        assert not files.delete(database)
+    assert paths.state_db.exists()
+
+    remove(owned(paths))
+
+    assert not paths.state_db.exists()
 
 
 @pytest.mark.parametrize("name", [n for n in SWAPPED if "runtimes" not in n])
