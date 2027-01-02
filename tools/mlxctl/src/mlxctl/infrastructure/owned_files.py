@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 import unicodedata
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -384,7 +384,7 @@ class Protection:
 
 
 @contextmanager
-def _opened(folder: Path, *, follow: bool = False) -> Iterator[int]:
+def _opened(folder: Path, *, follow: bool = False) -> Generator[int, None, None]:
     """Hold on to a folder, so that a path that changes cannot lead elsewhere."""
 
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
