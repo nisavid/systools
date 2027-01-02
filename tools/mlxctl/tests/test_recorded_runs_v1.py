@@ -178,6 +178,52 @@ def test_identity_is_checked_again_before_killing(store, change) -> None:
     assert process.signals == ["terminate"]
 
 
+CORRECTION = 2.0
+
+
+def record_moved_start_time(store: OperationalStateStore) -> None:
+    """Record what an earlier mlxd could after the system clock was corrected."""
+
+    token = birth_token(STARTED + CORRECTION)
+    record(store, pid=PID, process_identity=token)
+
+
+def test_process_recorded_with_a_moved_start_time_is_not_called_gone(store) -> None:
+    record_moved_start_time(store)
+    process = ObservedProcess()
+    runs = RecordedRuns(store, process_factory=process)
+
+    for check in (runs.require_gone, runs.stop):
+        with pytest.raises(ApplicationError, match="cannot tell whether PID 4242"):
+            check()
+
+    assert process.signals == []
+    assert latest_state(store) == "ready"
+
+
+def test_earlier_process_of_another_user_is_another_process(store) -> None:
+    record_moved_start_time(store)
+    process = ObservedProcess(uid=os.getuid() + 1)
+
+    RecordedRuns(store, process_factory=process).require_gone()
+
+
+def test_clock_correction_while_mlxctl_runs_does_not_hide_the_process(
+    store, monkeypatch
+) -> None:
+    record_process(store)
+    process = ObservedProcess()
+    process.__dict__["_proc"] = SimpleNamespace(
+        create_time=lambda *, monotonic: STARTED if monotonic else None
+    )
+    process.started = STARTED + CORRECTION  # what psutil's public API then says
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    RecordedRuns(store, process_factory=process).stop("coding")
+
+    assert process.signals == ["terminate"]
+
+
 def test_process_is_found_although_its_run_was_recorded_as_stopped(store) -> None:
     record_process(store)
     record(store, "stopped")
@@ -213,7 +259,7 @@ def child(request: pytest.FixtureRequest) -> Iterator[subprocess.Popen[bytes]]:
 
 def test_real_process_is_stopped(store, child) -> None:
     started = psutil.Process(child.pid).create_time()
-    record(store, pid=child.pid, process_identity=birth_token(started + 1))
+    record(store, pid=child.pid, process_identity=birth_token(started - 1))
     RecordedRuns(store).stop("coding")
     assert child.poll() is None
 

@@ -3,7 +3,8 @@
 mlxd owns its Service Runs. When it is gone, or no longer knows a run, only the
 recorded process ID and start time say which process that was. A process ID is
 reused, so a process counts as the recorded one only if its start time matches,
-and mlxctl signals it only if it also belongs to the current user.
+and mlxctl signals it only if it also belongs to the current user. A process that
+started later than the recorded one is another process.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import psutil
 from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.host_integration import private_socket_ready
 from mlxctl.infrastructure.state_store import OperationalStateStore
-from mlxctl.infrastructure.system_adapters import birth_token
+from mlxctl.infrastructure.system_adapters import recorded_start_time, start_time
 
 _ACTIVE_STATES = frozenset({"starting", "ready", "unhealthy", "stopping"})
 
@@ -124,8 +125,9 @@ class RecordedRuns:
         try:
             # A new handle each time: psutil caches the start time in the handle.
             process = self._process_factory(run.pid)
-            started = birth_token(process.create_time())
-            if run.birth_token is not None and started != run.birth_token:
+            started = start_time(process)
+            recorded = recorded_start_time(run.birth_token) if run.birth_token else None
+            if recorded is not None and started > recorded:
                 return ProcessState.GONE, None
             if process.status() == psutil.STATUS_ZOMBIE:
                 return ProcessState.GONE, None
@@ -134,7 +136,12 @@ class RecordedRuns:
             return ProcessState.GONE, None
         except (psutil.Error, OSError):
             return ProcessState.UNKNOWN, None
-        if run.birth_token is None or {owner.real, owner.effective} != {self._uid}:
+        own = {owner.real, owner.effective} == {self._uid}
+        if recorded is not None and started < recorded:
+            # Earlier mlxctl versions could record a time that psutil had moved
+            # forward after a clock correction, so this can still be the process.
+            return (ProcessState.UNKNOWN if own else ProcessState.GONE), None
+        if recorded is None or not own:
             return ProcessState.UNKNOWN, None
         return ProcessState.RUNNING, process
 
