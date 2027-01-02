@@ -17,6 +17,7 @@ from mlxctl.infrastructure.supervisor_v1 import (
     ManagedProcess,
     PreparedLaunch,
     ProcessIdentity,
+    ServiceNotFoundError,
     Supervisor,
 )
 
@@ -463,6 +464,36 @@ class TestSupervisor:
 
         assert removed.run.state == ServiceRunState.STOPPED
         assert "coding" not in self.gateway.routes
+
+    def test_service_deleted_from_the_configuration_can_be_wound_down(self) -> None:
+        transition = self.supervisor.start_service("coding")
+        assert transition.run.pid is not None
+        del self.desired.items["coding"]
+
+        assert self.supervisor.drain_service("coding").state == "drained"
+        stopped = self.supervisor.stop_service("coding")
+
+        assert stopped.run.state == ServiceRunState.STOPPED
+        assert not self.processes.processes[transition.run.pid].running
+        assert self.gateway.routes["coding"] == ("stopped", None)
+        assert self.store.snapshot_items[-1]["state"] == "stopped"
+
+    def test_supervisor_stops_a_service_deleted_from_the_configuration(self) -> None:
+        transition = self.supervisor.start_service("coding")
+        assert transition.run.pid is not None
+        del self.desired.items["coding"]
+
+        assert self.supervisor.stop().state == "stopped"
+
+        assert not self.processes.processes[transition.run.pid].running
+
+    def test_service_that_was_never_known_is_not_found(self) -> None:
+        for wind_down in (
+            self.supervisor.drain_service,
+            self.supervisor.stop_service,
+        ):
+            with pytest.raises(ServiceNotFoundError):
+                wind_down("unknown")
 
     def test_one_service_failure_does_not_stop_another(self) -> None:
         coding = self.supervisor.start_service("coding")

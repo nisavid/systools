@@ -25,6 +25,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
+import tomlkit
 from huggingface_hub import scan_cache_dir
 
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
@@ -139,8 +140,6 @@ class Mac:
 
     @property
     def config(self) -> dict:
-        import tomlkit
-
         return tomlkit.parse(self.paths.config_file.read_text()).unwrap()
 
     def append_to_config(self, text: str) -> None:
@@ -1171,3 +1170,26 @@ def test_removal_after_an_interrupted_removal_and_a_new_setup(
     assert mac.confirm(removal)["state"] == "complete"
     assert not mac.registered
     assert not mac.paths.config_file.exists()
+
+
+NO_CLIENTS = {"selection": {"clients": (), "client_options": {}}}
+
+
+def delete_service_from_config(mac: Mac) -> None:
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    cast(dict, config["services"]).pop(SERVICE)
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+
+
+def test_removal_stops_a_service_deleted_from_the_configuration(mac: Mac) -> None:
+    mac.setup(**NO_CLIENTS)
+    delete_service_from_config(mac)
+    removal = mac.preview("remove")
+    assert ready(removal)[:2] == ["service.drain", "service.stop"]
+
+    result = mac.confirm(removal)
+
+    assert result["state"] == "complete"
+    stopped = result["results"]["service.stop"][SERVICE]
+    assert stopped["run"]["state"] == "stopped"
+    assert not mac.paths.state_dir.exists()

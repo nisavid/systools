@@ -26,7 +26,7 @@ from mlxctl.infrastructure.control_client import (
     ControlResponse,
     UnixControlClient,
 )
-from mlxctl.infrastructure.supervisor_v1 import Supervisor
+from mlxctl.infrastructure.supervisor_v1 import ServiceNotFoundError, Supervisor
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -104,6 +104,17 @@ class SupervisorOperationPort:
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]:
         resource = str(parameters.get("resource", parameters.get("service", "")))
+        try:
+            return self._execute(operation, resource)
+        except ServiceNotFoundError as error:
+            raise ApplicationError(
+                "resource_not_found",
+                f"Inference Service {resource!r} is not configured and has no "
+                "Service Run under this Supervisor",
+                next_actions=("mlxctl service list",),
+            ) from error
+
+    def _execute(self, operation: str, resource: str) -> Mapping[str, object]:
         if operation == "supervisor.start":
             value = self._supervisor.start()
         elif operation == "supervisor.stop":
