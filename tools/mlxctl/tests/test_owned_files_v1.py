@@ -12,7 +12,6 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1075,61 +1074,6 @@ def test_one_folder_in_two_letter_cases_is_listed_once(home: Path) -> None:
     assert listing.stays == ()
     assert len(listing.folders) == 1
     assert len(listing.items) == 2
-
-
-@pytest.mark.parametrize(
-    "inside", ["optiq-1", "optiq-1/bin", f".optiq-1.staging-{TOKEN}/bin", "."]
-)
-def test_the_configuration_stays_while_it_protects_an_adopted_folder(
-    paths: MlxctlPaths, inside: str
-) -> None:
-    fill(paths)
-    adopted = paths.runtime_dir / inside
-    before = sorted(adopted.rglob("*"))
-    files = owned(paths, adopted=[adopted])
-    (row,) = [
-        row for row in files.listing().stays if row.folder == str(paths.config_dir)
-    ]
-    assert row.names == ("config.toml",)
-    assert f"that {adopted} is adopted" in row.reason
-    assert str(paths.config_file) not in files.listing().lasting()
-
-    remove(files)
-    remove(owned(paths, adopted=[adopted]))
-
-    assert sorted(adopted.rglob("*")) == before
-    assert [path.name for path in paths.config_dir.iterdir()] == ["config.toml"]
-
-
-@pytest.mark.parametrize(
-    "place", ["other", "data/models/mine", "earlier/runtimes/mine", "a", "absent/b"]
-)
-def test_any_adopted_folder_keeps_the_configuration(
-    paths: MlxctlPaths, home: Path, place: str
-) -> None:
-    fill(paths)
-    # Folders that mlxctl used with other settings, and may use again.
-    others = [replace(paths, data_dir=home / name) for name in ("earlier", "a/b/c")]
-    for other in others:
-        install(other)
-        unfinished(other)
-        (other.runtime_dir / "mine").mkdir()
-    adopted = home / place
-    if not place.startswith("absent"):
-        adopted.mkdir(parents=True, exist_ok=True)
-    before = sorted(adopted.rglob("*"))
-
-    remove(files := owned(paths, adopted=[adopted, home / "second"]))
-
-    reason, shown = stays(files)[str(paths.config_dir)]
-    assert shown == ("config.toml",)
-    assert f"that {adopted} (and 1 more) is adopted" in reason
-    commands = ("mlxctl service remove", "mlxctl model uninstall", "mlxctl remove")
-    assert sorted(map(reason.index, commands)) == [*map(reason.index, commands)]
-    assert "mlxctl runtime remove" in reason
-    for other in others:
-        remove(owned(other, adopted=[adopted]))
-    assert sorted(adopted.rglob("*")) == before
 
 
 @pytest.mark.parametrize(

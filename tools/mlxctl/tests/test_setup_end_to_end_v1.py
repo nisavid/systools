@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -46,7 +47,11 @@ from mlxctl.infrastructure import (
 from mlxctl.infrastructure.client_integrations import record_name
 from mlxctl.infrastructure.launchd import CommandResult
 from mlxctl.infrastructure.local_backend import LocalOperationBackend
-from mlxctl.infrastructure.model_intelligence import EvidenceState, TrustSignal
+from mlxctl.infrastructure.model_intelligence import (
+    EvidenceState,
+    RepositoryFile,
+    TrustSignal,
+)
 from mlxctl.infrastructure.model_supply import (
     CacheInventory,
     HuggingFaceHubClient,
@@ -409,6 +414,8 @@ class FakeHub:
 
 
 class FakeModelIntelligence:
+    repository_files: tuple[RepositoryFile, ...] = ()
+
     def __init__(self, *_arguments: object) -> None:
         pass
 
@@ -421,7 +428,7 @@ class FakeModelIntelligence:
                 ),
             ),
             compatibility=(),
-            repository_files=(),
+            repository_files=self.repository_files,
         )
 
 
@@ -1888,39 +1895,137 @@ def test_removal_refuses_a_database_of_another_program(mac: Mac) -> None:
     own.rename(mac.paths.state_db)
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_removal_keeps_an_adopted_installation_however_often_it_runs(
-    mac: Mac, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+def adopt(mac: Mac, kind: str, path: Path) -> str:
+    """Register an adopted path in config.toml, also one that mlxctl would refuse."""
+
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    table = cast(dict, config[f"{kind}s"])
+    (name,) = table
+    adopted = {**table[name].unwrap(), "provenance": "adopted"}
+    adopted["root" if kind == "runtime" else "path"] = str(path)
+    adopted.pop("bundle_id", None)
+    table[f"my-{kind}"] = adopted
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+    return f"my-{kind}"
+
+
+@pytest.mark.parametrize("kind", ["model", "runtime"])
+@pytest.mark.parametrize("place", ["data/runtimes/mine", "logs", "."])
+def test_removal_stops_first_if_an_adopted_path_overlaps_its_folders(
+    mac: Mac, kind: str, place: str
 ) -> None:
     mac.setup()
-    root = mac.paths.runtime_dir / BUNDLE
-    stage = mac.paths.runtime_dir / f".optiq-9.staging-{'0' * 32}"
-    (stage / "venv").mkdir(parents=True)
+    reviewed = mac.preview("remove")
+    path = mac.home / place
+    path.mkdir(exist_ok=True)
+    mac.users = {path, mac.paths.runtime_dir}
+    name = adopt(mac, kind, path)
+    before = mac.paths.config_file.read_bytes()
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(reviewed)):
+        with pytest.raises(ApplicationError) as raised:
+            remove()
+        assert raised.value.code == "adopted_path"
+        assert str(path) in raised.value.message
+
+    assert mac.registered
+    assert mac.config["clients"]
+    assert mac.paths.config_file.read_bytes() == before
+    assert (mac.paths.runtime_dir / BUNDLE).exists()
+
+    command = ["model", "uninstall"] if kind == "model" else ["runtime", "remove"]
+    assert f"`mlxctl {' '.join(command)} {name}`" in raised.value.message
+    mac.type(*command, name, "--yes")
+    mac.confirm(mac.preview("remove"))
+
+    assert not mac.paths.config_file.exists()
+
+
+@pytest.mark.parametrize("kind", ["model", "runtime"])
+def test_a_used_adopted_folder_can_be_unregistered_for_removal(
+    mac: Mac, kind: str
+) -> None:
+    mac.setup()
+    path = mac.paths.data_dir / "mine"
+    path.mkdir()
+    mac.users = {path}
+    name = adopt(mac, kind, path)
     config = tomlkit.parse(mac.paths.config_file.read_text())
-    runtimes = cast(dict, config["runtimes"])
-    for name, path in (("optiq-1-adopted", root), ("optiq-9-adopted", stage / "venv")):
-        runtimes[name] = {
-            **runtimes[BUNDLE].unwrap(),
-            "provenance": "adopted",
-            "root": str(path),
-        }
-        runtimes[name].pop("bundle_id", None)
+    service = cast(dict, config["services"])[SERVICE]
+    if kind == "runtime":
+        service["runtime"] = name
+    else:
+        cast(dict, config["aliases"])[service["model_alias"]]["installation"] = name
     mac.paths.config_file.write_text(tomlkit.dumps(config))
-    mac.users = {mac.paths.config_file, root, stage, mac.paths.runtime_dir}
-    before = sorted(mac.paths.runtime_dir.rglob("*"))
+    with pytest.raises(ApplicationError, match="mlxctl service remove"):
+        mac.preview("remove")
 
-    if interrupted:
-        with monkeypatch.context() as patch:
-            patch.setattr(OwnedFiles, "delete_folder", fail_to_delete)
-            with pytest.raises(ApplicationError, match="interrupted here"):
-                mac.confirm(mac.preview("remove"))
-    for _ in range(2):
-        removal = mac.preview("remove")
-        assert "is adopted" in json.dumps(removal["stays"])
-        mac.confirm(removal)
+    for client in mac.config["clients"]:
+        mac.type("client", "remove", client, "--yes")
+    mac.type("service", "remove", SERVICE, "--yes")
+    command = ["model", "uninstall"] if kind == "model" else ["runtime", "remove"]
+    mac.type(*command, name, "--yes")
+    mac.confirm(mac.preview("remove"))
 
-    assert sorted(mac.paths.runtime_dir.rglob("*")) == before
-    assert [path.name for path in mac.paths.config_dir.iterdir()] == ["config.toml"]
+    assert not mac.paths.config_file.exists()
+    assert [item.name for item in mac.paths.data_dir.iterdir()] == ["mine"]
+
+
+@pytest.mark.parametrize("kind", ["model", "runtime"])
+def test_an_adopted_folder_can_be_moved_out_for_removal(mac: Mac, kind: str) -> None:
+    mac.setup()
+    path = mac.paths.runtime_dir / "mine"
+    path.mkdir()
+    mac.users = {path, mac.paths.runtime_dir}
+    (path / "weights").write_text("x")
+    adopt(mac, kind, path)
+    with pytest.raises(ApplicationError, match="move it out"):
+        mac.preview("remove")
+
+    path.rename(mac.home / "mine")
+    mac.confirm(mac.preview("remove"))
+
+    assert not mac.paths.config_dir.exists()
+    assert (mac.home / "mine/weights").read_text() == "x"
+
+
+def test_setup_works_after_a_removal_with_adopted_paths(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mac.setup()
+    runtime = mac.home / "my-runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin/optiq").write_text("runs")
+    (runtime / "bin/optiq").chmod(0o755)
+    model = mac.home / "my-model"
+    model.mkdir(mode=0o700)
+    (model / "config.json").write_text("{}")
+    blob = hashlib.sha1(b"blob 2\0{}", usedforsecurity=False).hexdigest()
+    file = RepositoryFile(path="config.json", size=2, blob_id=blob)
+    monkeypatch.setattr(FakeModelIntelligence, "repository_files", (file,))
+    mac.type("runtime", "adopt", "optiq", "--path", str(runtime), "--yes")
+    mac.type(
+        *("model", "adopt", "me/mine", "--revision", "a" * 40),
+        *("--path", str(model), "--yes"),
+    )
+    adopted = [
+        item
+        for table in ("models", "runtimes")
+        for item in mac.config[table].values()
+        if item.get("provenance") == "adopted"
+    ]
+    assert len(adopted) == 2
+    before = {path: path.lstat() for path in (*runtime.rglob("*"), *model.rglob("*"))}
+
+    assert mac.confirm(mac.preview("remove"))["stays"] == []
+
+    assert not mac.paths.config_dir.exists()
+    assert not mac.paths.data_dir.exists()
+    after = {path: path.lstat() for path in (*runtime.rglob("*"), *model.rglob("*"))}
+    assert after == before
+    mac.setup()
+    assert list(mac.config["runtimes"]) == [BUNDLE]
+    assert mac.requests == 2  # each setup ends with a request that is answered
 
 
 def fail_to_delete(*_arguments: object) -> None:

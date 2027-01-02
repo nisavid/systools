@@ -496,8 +496,7 @@ class OwnedFiles:
     """List and delete what mlxctl made in its four folders.
 
     `services` names the services whose logs mlxctl wrote. `protected` holds paths
-    that stay even inside something that mlxctl made. So do the `adopted` paths,
-    which only the configuration names. `removing` names client
+    that stay even inside something that mlxctl made. `removing` names client
     records that an earlier step still has to work through. `stopped` says that mlxd
     is known to be gone.
     """
@@ -508,7 +507,6 @@ class OwnedFiles:
         *,
         services: Collection[str] = (),
         protected: Iterable[Path] = (),
-        adopted: Collection[Path] = (),
         removing: Collection[str] = (),
         stopped: bool = False,
     ) -> None:
@@ -523,9 +521,8 @@ class OwnedFiles:
         clients = paths.state_dir / "clients"
         self._has_records = has_client_records(clients, removing=removing)
         self._protection = Protection(
-            (*protected, *adopted, *((clients,) if self._has_records else ()))
+            (*protected, *((clients,) if self._has_records else ()))
         )
-        self._adopted = tuple(adopted)
 
     def listing(self) -> Listing:
         folders = self._folders()
@@ -718,8 +715,6 @@ class OwnedFiles:
                     problem, written = _checked(rule, path, status)
                 except FileNotFoundError:
                     return None
-            if problem is None and rule.step is Step.CONFIG:
-                problem = self._config_use()
             if problem is not None:
                 return problem
             if (
@@ -746,27 +741,6 @@ class OwnedFiles:
             ):
                 return rule
         return None
-
-    def _config_use(self) -> str | None:
-        """Say why the configuration must stay, if it names an adopted path.
-
-        Without it, a later removal would not know that the path is adopted. That
-        removal can have other folders than this one, so where the path lies now does
-        not show that it is safe.
-        """
-
-        if not self._adopted:
-            return None
-        first, *others = self._adopted
-        more = f" (and {len(others)} more)" if others else ""
-        return (
-            f"Only this file says that {first}{more} is adopted. Without it, a later "
-            "removal could delete an adopted folder. To let this file go, first move "
-            "the adopted folders that you want to keep out of mlxctl's folders. Then "
-            "run `mlxctl service remove` for each service that uses what you adopted, "
-            "`mlxctl model uninstall` or `mlxctl runtime remove` for what you adopted, "
-            "and `mlxctl remove` again. Or delete the file yourself."
-        )
 
 
 def _rows(
