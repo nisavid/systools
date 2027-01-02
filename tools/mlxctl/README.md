@@ -447,6 +447,11 @@ service, removal stops, names the service and process ID, and keeps mlxctl's
 state. Check the process with `ps -p PID`, stop it if it is the service, and run
 `mlxctl remove` again. Each run looks for these processes again.
 
+A Supervisor that you have not restarted since an older mlxctl version keeps
+using the old code. It cannot stop a running service that you deleted from
+`config.toml`, so `mlxctl remove` and `mlxctl supervisor stop` both fail. Put the
+service back in `config.toml` and run `mlxctl remove` again.
+
 Removal ends with a `Kept` list when something stays. A client setting that no
 longer has the value mlxctl set is yours now, so mlxctl leaves it. The list
 names the setting, its file, and the backup of the file from before mlxctl
