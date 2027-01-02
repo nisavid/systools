@@ -9,6 +9,7 @@ operational state, and client files are real, inside a temporary home.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -763,9 +764,16 @@ def test_setup_neither_returns_nor_stores_the_generated_text(
 
     assert result["results"]["verify.request"] == {"ok": True, "text_in": field}
     assert "INST" not in json.dumps(result)
-    stored = [path for path in mac.paths.state_dir.rglob("*") if path.is_file()]
+    # Stop the writer, so nothing moves between database files during the scan.
+    mac.stop_daemon()
+    stored = []
+    for path in mac.paths.state_dir.rglob("*"):
+        if path.is_file():  # Not the folders or the control socket.
+            # SQLite may delete its side files at any moment.
+            with contextlib.suppress(FileNotFoundError):
+                stored.append(path.read_bytes())
     assert stored
-    assert not any(b"INST" in path.read_bytes() for path in stored)
+    assert not any(b"INST" in content for content in stored)
 
 
 def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
@@ -776,7 +784,8 @@ def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
     removal = mac.preview("remove")
 
     with log.open("a") as stream:
-        stream.write("one more line\n")
+        # Far more than the database files can shrink between two previews.
+        stream.write("one more line\n" * 600_000)
 
     grown = mac.preview("remove")
     assert grown["freed_bytes_estimate"] > removal["freed_bytes_estimate"]
