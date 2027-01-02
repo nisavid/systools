@@ -260,7 +260,7 @@ class Mac:
         for text in created:
             path = Path(text)
             if text and "/" not in text:  # relative to a folder that is open
-                assert files.writes(Area.STATE, text), text
+                assert any(files.writes(area, text) for area in Area), text
             elif path.parent in areas and path not in areas and path not in self.users:
                 assert files.writes(areas[path.parent], path.name), path
 
@@ -1251,22 +1251,22 @@ def test_setup_restores_what_a_partial_deletion_removed(
     mac.setup()
     configured = mac.config
     removal = mac.preview("remove")
-    unlink = Path.unlink
+    unlink = os.unlink
 
-    def fail_halfway(path: Path) -> None:
-        unlink(path / ".mlxctl-runtime-owner.json")
+    def fail_halfway(name: str, *, dir_fd: int) -> None:
+        unlink(f"{name}/.mlxctl-runtime-owner.json", dir_fd=dir_fd)
         raise OSError("the folder is in use")
 
-    def fail_at_database(path: Path, missing_ok: bool = False) -> None:
-        if path == mac.paths.state_db:
+    def fail_at_database(path: str, **options: Any) -> None:
+        if path == mac.paths.state_db.name:
             raise OSError("the folder is in use")
-        unlink(path, missing_ok)
+        unlink(path, **options)
 
     with monkeypatch.context() as patch:
         if stop == "installation":
             patch.setattr(owned_files.shutil, "rmtree", fail_halfway)
         else:
-            patch.setattr(Path, "unlink", fail_at_database)
+            patch.setattr(os, "unlink", fail_at_database)
         with pytest.raises(ApplicationError, match="the folder is in use"):
             mac.confirm(removal)
     assert not mac.paths.config_file.exists()

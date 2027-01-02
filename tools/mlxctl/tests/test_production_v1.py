@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import psutil
@@ -783,14 +783,15 @@ class TestProductionComposition:
         paths = resolve_paths(home=tmp_path, environment={})
         paths.prepare()
         files = partial(OwnedFiles, paths)
-        rmdir = Path.rmdir
+        rmdir = os.rmdir
+        logs = paths.log_dir.stat().st_ino
 
-        def fail_for_logs(path: Path) -> None:
-            if path == paths.log_dir:
+        def fail_for_logs(path: str, **options: Any) -> None:
+            if os.stat(path, **options).st_ino == logs:
                 raise OSError(16, "Resource busy")
-            rmdir(path)
+            rmdir(path, **options)
 
-        monkeypatch.setattr(Path, "rmdir", fail_for_logs)
+        monkeypatch.setattr(os, "rmdir", fail_for_logs)
 
         result = OwnedStateRemover(files, confirm_stopped=lambda: None).execute(
             "state.remove", {"paths": files().listing().lasting(), "confirmed": True}

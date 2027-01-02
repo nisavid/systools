@@ -8,7 +8,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from mlxctl.infrastructure.owned_files import (
     UNRECOGNIZED,
     OwnedFiles,
     OwnedItem,
+    Protection,
     Step,
 )
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
@@ -606,8 +607,8 @@ def test_an_interrupted_deletion_can_be_finished(
     (paths.runtime_dir / f".optiq-1.staging-{TOKEN}/bin").rmdir()
     (paths.runtime_dir / f".optiq-1.staging-{TOKEN}").rmdir()
 
-    def fail(path: Path) -> None:
-        (path / ".mlxctl-runtime-owner.json").unlink()
+    def fail(name: str, *, dir_fd: int) -> None:
+        os.unlink(f"{name}/.mlxctl-runtime-owner.json", dir_fd=dir_fd)
         raise OSError("interrupted")
 
     with monkeypatch.context() as patch:
@@ -627,10 +628,10 @@ def test_an_empty_folder_that_cannot_be_deleted_is_explained(
 ) -> None:
     paths.prepare()
 
-    def busy(_path: Path) -> None:
+    def busy(_path: str, **_options: object) -> None:
         raise OSError(16, "Resource busy")
 
-    monkeypatch.setattr(Path, "rmdir", busy)
+    monkeypatch.setattr(os, "rmdir", busy)
 
     reason = owned(paths).delete_folder(paths.log_dir)
 
@@ -660,3 +661,176 @@ def test_configuration_goes_first_and_the_database_last(paths: MlxctlPaths) -> N
     assert deleted[-1] == "state.sqlite3"
     assert deleted.index("optiq-1") < deleted.index("supervisor.log")
     assert deleted.index("coding.log") < deleted.index("gateway.token")
+
+
+def swap_after_judging(
+    monkeypatch: pytest.MonkeyPatch, target: Path, swap: Callable[[], None]
+) -> None:
+    """Change the folders right after mlxctl decided to delete the target."""
+
+    judge = OwnedFiles._judge
+
+    def judge_then_swap(files: OwnedFiles, folder: Any, path: Path) -> object:
+        found = judge(files, folder, path)
+        if path == target:
+            swap()
+        return found
+
+    monkeypatch.setattr(OwnedFiles, "_judge", judge_then_swap)
+
+
+@pytest.mark.parametrize("name", ["logs/supervisor.log", "data/runtimes/optiq-1"])
+def test_a_swapped_folder_does_not_lead_the_deletion_elsewhere(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    elsewhere = home / "elsewhere"
+    mine = elsewhere / target.name
+    if target.is_dir():
+        mine.mkdir(parents=True)
+        (mine / "mine.txt").write_text("mine")
+    else:
+        elsewhere.mkdir()
+        mine.write_text("mine")
+
+    def swap() -> None:
+        target.parent.rename(home / "moved")
+        target.parent.symlink_to(elsewhere)
+
+    swap_after_judging(monkeypatch, target, swap)
+    files.delete(item)
+
+    assert mine.exists()
+    assert not mine.is_dir() or (mine / "mine.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "logs/supervisor.log",
+        "data/runtimes/optiq-1",
+        f"data/runtimes/.optiq-1.staging-{TOKEN}",
+    ],
+)
+def test_an_entry_swapped_after_judging_stays(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    mine = home / "mine"
+    if target.is_dir():
+        mine.mkdir()
+        (mine / "mine.txt").write_text("mine")
+    else:
+        mine.write_text("mine")
+
+    def swap() -> None:
+        target.rename(home / "moved")
+        mine.rename(target)
+
+    swap_after_judging(monkeypatch, target, swap)
+
+    assert files.delete(item) is False
+    assert target.exists()
+    assert not target.is_dir() or (target / "mine.txt").exists()
+
+
+def ignore_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the calls that look paths up ignore letter case, as macOS does."""
+
+    listdir = os.listdir
+
+    def find(path: Any) -> Any:
+        if not isinstance(path, str | Path):
+            return path
+        found = "/"
+        for part in Path(path).parts[1:]:
+            try:
+                entries = listdir(found)
+            except OSError:
+                entries = []
+            same = [name for name in entries if name.casefold() == part.casefold()]
+            found = os.path.join(found, part if part in same else (*same, part)[0])
+        return found
+
+    for name in ("stat", "lstat", "listdir", "open"):
+        original = getattr(os, name)
+
+        def call(path: Any, *arguments: Any, original=original, **options: Any) -> Any:
+            return original(
+                path if options.get("dir_fd") else find(path), *arguments, **options
+            )
+
+        monkeypatch.setattr(os, name, call)
+
+
+@pytest.fixture
+def no_case(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (home / "probe").touch()
+    if not (home / "PROBE").exists():
+        ignore_case(monkeypatch)
+        assert (home / "PROBE").exists()
+    (home / "probe").unlink()
+
+
+@pytest.mark.usefixtures("no_case")
+def test_a_protected_path_in_other_letter_case_stays(
+    paths: MlxctlPaths, home: Path
+) -> None:
+    fill(paths)
+    cache = paths.runtime_dir / "optiq-1/hub"
+    cache.mkdir()
+
+    remove(owned(paths, protected=[home / "DATA/Runtimes/OPTIQ-1/Hub"]))
+
+    assert cache.exists()
+
+
+def test_a_protected_path_that_does_not_exist_yet_ignores_case(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    root = paths.runtime_dir / "optiq-1"
+    protection = Protection([root / "Hub/Caf\N{LATIN SMALL LETTER E WITH ACUTE}"])
+
+    assert protection.refusal(root) is not None
+    assert protection.refusal(root / "hub") is not None
+    assert protection.refusal(root / "hub/cafe\N{COMBINING ACUTE ACCENT}/x") is not None
+    assert protection.refusal(root / "hub/other") is None
+
+
+@pytest.mark.usefixtures("no_case")
+def test_an_own_folder_in_other_letter_case_keeps_its_installation(home: Path) -> None:
+    paths = MlxctlPaths(
+        home / "config", home / "state", home / "data", home / "DATA/RUNTIMES/B/logs"
+    )
+    install(MlxctlPaths(home, home, home / "data", home), "b")
+    (home / "data/runtimes/b/logs").mkdir()
+    for folder in ("config", "state"):
+        (home / folder).mkdir()
+    mine = home / "data/runtimes/b/logs/mine.txt"
+    mine.write_text("mine")
+
+    remove(owned(paths))
+
+    assert mine.exists()
+    assert (home / "data/runtimes/b/bin/python").exists()
+
+
+@pytest.mark.usefixtures("no_case")
+def test_one_folder_in_two_letter_cases_is_listed_once(home: Path) -> None:
+    (home / "one").mkdir()
+    paths = MlxctlPaths(home / "one", home / "ONE", home / "One", home / "one")
+    (home / "one/gateway.token").write_text("a" * 43 + "\n")
+    (home / "one/supervisor.log").write_text("x")
+
+    listing = owned(paths).listing()
+
+    assert listing.stays == ()
+    assert len(listing.folders) == 1
+    assert len(listing.items) == 2

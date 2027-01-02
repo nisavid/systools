@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -91,6 +93,8 @@ class OwnedItem:
     path: Path
     step: Step
     lasting: Path | None
+    # The device and inode that were judged.
+    identity: tuple[int, int] = field(default=(0, 0), compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,51 +285,84 @@ def _actual(path: Path) -> Path:
     return Path(os.path.realpath(path))
 
 
-def _identities(path: Path) -> Iterator[object]:
-    """Yield what identifies a path: its name as written, and the file itself."""
+def _identity(path: Path) -> tuple[object, ...]:
+    """Identify a path by the file itself, or else by where it would be.
 
-    yield os.path.abspath(path)
-    try:
-        status = path.stat()
-    except OSError:
-        return
-    yield status.st_dev, status.st_ino
+    macOS usually ignores letter case, and the normalization of accents, so the text
+    of two paths does not say whether they are the same.
+    """
+
+    missing: list[str] = []
+    path = Path(os.path.abspath(path))
+    while True:
+        try:
+            status = path.stat()
+        except OSError:
+            if path == path.parent:
+                return tuple(missing)
+            missing.append(unicodedata.normalize("NFD", path.name).casefold())
+            path = path.parent
+        else:
+            return status.st_dev, status.st_ino, *reversed(missing)
+
+
+def _holders(path: Path) -> Iterator[Path]:
+    """Yield a path and every folder that it is in, as written and without links."""
+
+    for end in (Path(os.path.abspath(path)), _actual(path)):
+        yield end
+        yield from end.parents
+
+
+def _holds(target: Path, path: Path) -> bool:
+    identity = _identity(target)
+    return any(_identity(holder) == identity for holder in _holders(path))
 
 
 class Protection:
-    """Refuse to delete a protected path, anything in it, or anything around it.
-
-    Paths are compared as written, with links resolved, and by file identity, which
-    also covers a file system that ignores case.
-    """
+    """Refuse to delete a protected path, anything in it, or anything around it."""
 
     def __init__(self, paths: Iterable[Path]) -> None:
         self._protected: dict[object, Path] = {}
         self._around: dict[object, Path] = {}
         for path in paths:
             for end in (path, _actual(path)):
-                for identity in _identities(end):
-                    self._protected[identity] = path
-                for parent in end.parents:
-                    for identity in _identities(parent):
-                        self._around[identity] = path
+                self._protected[_identity(end)] = path
+            for holder in _holders(path):
+                self._around[_identity(holder)] = path
 
     def refusal(self, target: Path) -> str | None:
         """Say why a path must stay, or nothing if it is not protected."""
 
-        ends = (target, _actual(target))
-        for end in ends:
-            for holder in (end, *end.parents):
-                for identity in _identities(holder):
-                    if identity in self._protected:
-                        path = self._protected[identity]
-                        return f"It is in {path}, which mlxctl does not delete."
-        for end in ends:
-            for identity in _identities(end):
-                if identity in self._around:
-                    path = self._around[identity]
-                    return f"It holds {path}, which mlxctl does not delete."
+        for holder in _holders(target):
+            if path := self._protected.get(_identity(holder)):
+                return f"It is in {path}, which mlxctl does not delete."
+        for end in (target, _actual(target)):
+            if path := self._around.get(_identity(end)):
+                return f"It holds {path}, which mlxctl does not delete."
         return None
+
+
+@contextmanager
+def _opened(folder: Path, *, follow: bool = False) -> Iterator[int]:
+    """Hold on to a folder, so that a path that changes cannot lead elsewhere."""
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    descriptor = os.open(folder, flags if follow else flags | os.O_NOFOLLOW)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _entry(folder: int, name: str) -> tuple[int, int] | None:
+    """Identify an entry of an open folder, without following a link."""
+
+    try:
+        status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return status.st_dev, status.st_ino
 
 
 class OwnedFiles:
@@ -363,13 +400,14 @@ class OwnedFiles:
     def listing(self) -> Listing:
         folders = self._folders()
         stays: list[StayingItems] = []
-        staying: set[Path] = set()
+        staying: set[object] = set()
         items: list[OwnedItem] = []
         innermost_first = sorted(
-            folders, key=lambda folder: len(folder.parts), reverse=True
+            folders.items(),
+            key=lambda entry: len(_actual(entry[1].path).parts),
+            reverse=True,
         )
-        for actual in innermost_first:
-            folder = folders[actual]
+        for identity, folder in innermost_first:
             reasons: dict[str, list[str]] = {}
             for name in sorted(os.listdir(folder.path)):
                 path = folder.path / name
@@ -377,7 +415,7 @@ class OwnedFiles:
                 if isinstance(found, OwnedItem):
                     items.append(found)
                     continue
-                if not path.is_symlink() and (inner := _actual(path)) in folders:
+                if not path.is_symlink() and (inner := _identity(path)) in folders:
                     if inner not in staying:
                         continue
                     found = "Something in it stays."
@@ -386,11 +424,11 @@ class OwnedFiles:
             if not reasons and (refusal := self._protection.refusal(folder.path)):
                 reasons[refusal] = []
             if reasons:
-                staying.add(actual)
+                staying.add(identity)
                 stays.extend(_rows(folder, reasons))
         return Listing(
             tuple(sorted(items, key=lambda item: _STEPS.index(item.step))),
-            tuple(folders[actual].path for actual in innermost_first),
+            tuple(folder.path for _identity, folder in innermost_first),
             tuple(stays),
         )
 
@@ -410,18 +448,24 @@ class OwnedFiles:
             raise ApplicationError(
                 "unsafe_path", f"refusing to delete {item.path}: {refusal}"
             )
-        folder = self._folders().get(_actual(item.path.parent))
+        folder = self._folders().get(_identity(item.path.parent))
         if folder is None:
             raise ApplicationError(
                 "unsafe_path",
                 f"refusing to delete {item.path}: it is not in an mlxctl folder",
             )
-        if self._judge(folder, item.path) != item:
-            return False
-        if item.step is Step.RUNTIMES:
-            _delete_installation(item.path)
-        else:
-            item.path.unlink(missing_ok=True)
+        name = item.path.name
+        with _opened(item.path.parent) as parent:
+            found = self._judge(folder, item.path)
+            if not isinstance(found, OwnedItem) or found != item:
+                return False
+            # The path can lead elsewhere by now. What was judged must be here.
+            if _entry(parent, name) != found.identity:
+                return False
+            if item.step is Step.RUNTIMES:
+                return _delete_installation(parent, name, found.identity)
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
         return True
 
     def delete_folder(self, folder: Path) -> str | None:
@@ -430,7 +474,13 @@ class OwnedFiles:
         if self._protection.refusal(folder):
             return None  # the listing says why
         try:
-            folder.rmdir()
+            status = folder.lstat()
+            identity = status.st_dev, status.st_ino
+            if identity not in self._folders():
+                return None
+            with _opened(folder.parent, follow=True) as parent:
+                if _entry(parent, folder.name) == identity:
+                    os.rmdir(folder.name, dir_fd=parent)
         except FileNotFoundError:
             return None
         except OSError as error:
@@ -469,11 +519,11 @@ class OwnedFiles:
             )
         return tuple(rows)
 
-    def _folders(self) -> dict[Path, _Folder]:
-        """Map each distinct folder, with links resolved, to its areas."""
+    def _folders(self) -> dict[object, _Folder]:
+        """Map the identity of each distinct folder to its path and areas."""
 
         paths = self._paths
-        folders: dict[Path, _Folder] = {}
+        folders: dict[object, _Folder] = {}
 
         def add(path: Path, area: Area) -> None:
             try:
@@ -482,7 +532,8 @@ class OwnedFiles:
                 return
             # A link, or another user's folder, is an entry that stays.
             if stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid():
-                folders.setdefault(_actual(path), _Folder(path)).areas.add(area)
+                identity = status.st_dev, status.st_ino
+                folders.setdefault(identity, _Folder(path)).areas.add(area)
 
         roots = (
             (Area.CONFIG, paths.config_dir),
@@ -503,8 +554,7 @@ class OwnedFiles:
             return refusal
         # An installation goes as a whole, which must not take a folder along that
         # is emptied by name.
-        actual = _actual(path)
-        if any(folder.is_relative_to(actual) for folder in self._folders()):
+        if any(_holds(path, folder.path) for folder in self._folders().values()):
             return "One of mlxctl's own folders is in it."
         return None
 
@@ -550,6 +600,7 @@ class OwnedFiles:
                 path,
                 rule.step,
                 path.with_name(rule.stands_for or path.name) if rule.lasting else None,
+                (status.st_dev, status.st_ino),
             )
         return UNRECOGNIZED
 
@@ -564,14 +615,23 @@ def _rows(folder: _Folder, reasons: dict[str, list[str]]) -> Iterator[StayingIte
         note = None
 
 
-def _delete_installation(path: Path) -> None:
+def _delete_installation(parent: int, name: str, identity: tuple[int, int]) -> bool:
     """Delete a whole installation so that a later run can finish the job.
 
     It first gets the name of an unfinished install. A folder that lost its marker
     halfway would stay for good under its own name, and keep setup from installing
-    the runtime again.
+    the runtime again. Nobody else knows the new name, so what was renamed can be
+    checked before it is deleted.
     """
 
-    if _UNFINISHED.fullmatch(path.name) is None:
-        path = path.rename(path.with_name(f".{path.name}.staging-{uuid4().hex}"))
-    shutil.rmtree(path)
+    if _UNFINISHED.fullmatch(name):
+        stem = name.rpartition(".staging-")[0]
+    else:
+        stem = f".{name}"
+    stage = f"{stem}.staging-{uuid4().hex}"
+    os.rename(name, stage, src_dir_fd=parent, dst_dir_fd=parent)
+    if _entry(parent, stage) != identity:
+        os.rename(stage, name, src_dir_fd=parent, dst_dir_fd=parent)
+        return False
+    shutil.rmtree(stage, dir_fd=parent)
+    return True
