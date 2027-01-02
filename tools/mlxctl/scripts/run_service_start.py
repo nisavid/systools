@@ -275,10 +275,15 @@ def configure(report: Report, installation: str) -> bool:
     if not report.check(MODEL_INSTALLED, result.status == 0, describe(result)):
         return False
     create = ("--model-alias", SERVICE, "--runtime", installation, "--yes", "--json")
-    good = mlxctl(results, "service", "create", SERVICE, *create)
+    # The help says that --route defaults to the service name, but leaving it out
+    # is refused. --pinned keeps low memory from stopping the service mid-test.
+    good = mlxctl(
+        results,
+        *("service", "create", SERVICE, "--route", SERVICE, "--pinned", *create),
+    )
     bad = mlxctl(
         results,
-        *("service", "create", BAD_SERVICE, *create),
+        *("service", "create", BAD_SERVICE, "--route", BAD_SERVICE, *create),
         *("--options", json.dumps(BAD_OPTIONS)),
     )
     return report.check(
