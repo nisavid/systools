@@ -9,11 +9,12 @@ import sqlite3
 import stat
 import threading
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_VERSION = 1
+_TABLES = frozenset({"operations", "events", "snapshots", "metrics"})
 _SENSITIVE_KEYS = frozenset(
     {
         "messages",
@@ -338,6 +339,24 @@ class OperationalStateStore:
                     os.fchmod(descriptor, 0o600)
             finally:
                 os.close(descriptor)
+
+
+def unknown_tables(path: Path) -> tuple[str, ...]:
+    """Name what an existing database holds besides mlxctl's own tables."""
+
+    with closing(
+        sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=10)
+    ) as connection:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')"
+        ).fetchall()
+    return tuple(
+        sorted(
+            name
+            for (name,) in rows
+            if name not in _TABLES and not name.startswith("sqlite_")
+        )
+    )
 
 
 def _identity(dto: Mapping[str, object], key: str, noun: str) -> str:

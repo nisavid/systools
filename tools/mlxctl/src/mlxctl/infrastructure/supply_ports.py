@@ -44,6 +44,9 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeManager,
 )
 
+# Proves that mlxctl made a Runtime Installation.
+RUNTIME_MARKER = ".mlxctl-runtime-owner.json"
+
 
 class SupplyPortError(ValueError):
     """A requested supply transition is invalid or unsafe."""
@@ -614,8 +617,10 @@ class RuntimeSupplyPort:
             else None
         )
         try:
-            self._validate_managed_installation(
-                bundle_id, self._installation_root / bundle_id
+            validate_managed_installation(
+                bundle_id,
+                self._installation_root / bundle_id,
+                self._installation_root,
             )
             verified = self._manager.verify_tested(bundle_id, self._installation_root)
             if registered is not None and registered != replace(
@@ -753,8 +758,10 @@ class RuntimeSupplyPort:
             )
         _require_confirmed(parameters, "runtime removal")
         if installation.provenance != "adopted":
-            self._validate_managed_installation(
-                installation.installation_id, installation.root
+            validate_managed_installation(
+                installation.installation_id,
+                installation.root,
+                self._installation_root,
             )
             self._filesystem.remove(installation.root)
         self._remove_runtime_record(resource)
@@ -787,8 +794,10 @@ class RuntimeSupplyPort:
             _require_confirmed(parameters, "runtime pruning")
         for installation in candidates:
             if installation.provenance != "adopted":
-                self._validate_managed_installation(
-                    installation.installation_id, installation.root
+                validate_managed_installation(
+                    installation.installation_id,
+                    installation.root,
+                    self._installation_root,
                 )
         for installation in candidates:
             if installation.provenance != "adopted":
@@ -807,7 +816,7 @@ class RuntimeSupplyPort:
             self._installation_root,
             installation.installation_id,
         )
-        marker = root / ".mlxctl-runtime-owner.json"
+        marker = root / RUNTIME_MARKER
         payload = json.dumps(
             {
                 "installation_id": installation.installation_id,
@@ -842,49 +851,6 @@ class RuntimeSupplyPort:
             raise
         else:
             os.close(descriptor)
-
-    def _validate_managed_installation(self, installation_id: str, path: Path) -> None:
-        """Check the folder and its ownership marker without running anything."""
-
-        root = _validate_runtime_directory(
-            path, self._installation_root, installation_id
-        )
-        marker = root / ".mlxctl-runtime-owner.json"
-        try:
-            descriptor = os.open(
-                marker,
-                os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
-            )
-        except OSError as error:
-            raise SupplyPortError(
-                f"runtime ownership marker is missing or unsafe: {marker}"
-            ) from error
-        try:
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-                raise SupplyPortError(
-                    f"runtime ownership marker is not a private file: {marker}"
-                )
-            with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                raw = stream.read(16 * 1024 + 1)
-        finally:
-            os.close(descriptor)
-        if len(raw) > 16 * 1024:
-            raise SupplyPortError("runtime ownership marker exceeds the size limit")
-        expected = {
-            "installation_id": installation_id,
-            "owner": "mlxctl",
-            "root": str(root),
-            "schema_version": 1,
-        }
-        try:
-            observed = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise SupplyPortError("runtime ownership marker is invalid") from error
-        if observed != expected:
-            raise SupplyPortError(
-                "runtime ownership marker does not match the registry"
-            )
 
     def _tested_bundle(self, runtime: str, bundle_id: str | None):
         choices = tuple(
@@ -1815,3 +1781,45 @@ def _validate_runtime_directory(
             "installation identity"
         )
     return resolved
+
+
+def validate_managed_installation(
+    installation_id: str, path: Path, installation_root: Path
+) -> None:
+    """Check the folder and its ownership marker without running anything."""
+
+    root = _validate_runtime_directory(path, installation_root, installation_id)
+    marker = root / RUNTIME_MARKER
+    try:
+        descriptor = os.open(
+            marker,
+            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as error:
+        raise SupplyPortError(
+            f"runtime ownership marker is missing or unsafe: {marker}"
+        ) from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise SupplyPortError(
+                f"runtime ownership marker is not a private file: {marker}"
+            )
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(16 * 1024 + 1)
+    finally:
+        os.close(descriptor)
+    if len(raw) > 16 * 1024:
+        raise SupplyPortError("runtime ownership marker exceeds the size limit")
+    expected = {
+        "installation_id": installation_id,
+        "owner": "mlxctl",
+        "root": str(root),
+        "schema_version": 1,
+    }
+    try:
+        observed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SupplyPortError("runtime ownership marker is invalid") from error
+    if observed != expected:
+        raise SupplyPortError("runtime ownership marker does not match the registry")

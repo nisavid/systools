@@ -496,6 +496,14 @@ class HuggingFaceHubClient:
         return scan_cache_dir().delete_revisions(*commit_hashes)
 
 
+def shared_cache_root() -> Path:
+    """Return the folder that holds every model in the shared Hugging Face cache."""
+
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    return Path(HF_HUB_CACHE)
+
+
 _COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40,64}\Z")
 _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 

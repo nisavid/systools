@@ -1298,10 +1298,19 @@ def _parse_toml(raw: bytes) -> TOMLDocument:
     return tomlkit.parse(text) if text.strip() else tomlkit.document()
 
 
-def has_client_records(ownership_dir: Path) -> bool:
+def integration_name(file_name: str) -> str:
+    """Name the integration that a file in the ownership directory belongs to."""
+
+    return file_name.split(".")[0].split("-")[0]
+
+
+def has_client_records(ownership_dir: Path, *, removing: Collection[str] = ()) -> bool:
     """Say whether client settings are left that only these records can undo."""
 
-    return any(ownership_dir.glob(_RECORDS))
+    return any(
+        integration_name(record.name) not in removing
+        for record in ownership_dir.glob(_RECORDS)
+    )
 
 
 def kept_client_settings(
@@ -1317,7 +1326,7 @@ def kept_client_settings(
 
     kept: list[KeptItem] = []
     for record in sorted(ownership_dir.glob(_RECORDS)):
-        name = record.name.split(".")[0].split("-")[0]
+        name = integration_name(record.name)
         if name in removing:
             continue
         try:
