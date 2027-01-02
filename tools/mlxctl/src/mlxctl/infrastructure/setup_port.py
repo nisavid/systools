@@ -221,7 +221,7 @@ class SetupOperationPort:
             material[step.id] = result
             return SetupEvidence.complete(
                 step,
-                _json({"result": _content_free_result(step.id, result)}),
+                _json({"result": result}),
             )
 
         try:
@@ -452,9 +452,9 @@ class SetupOperationPort:
         if step.id == "verify.request":
             review.require_gateway()
             result = self._verifier.execute("verify.request", step.inputs)
-            if result.get("ok") is not True or result.get("text") != "mlxctl ready":
+            if result.get("ok") is not True or not result.get("text_in"):
                 raise RuntimeError(
-                    "the first Gateway request did not return the exact readiness response"
+                    "the first Gateway request returned no generated text"
                 )
             return result
         raise RuntimeError(f"unsupported setup step: {step.id}")
@@ -875,18 +875,6 @@ def _restore_material(evidence: Iterable[SetupEvidence]) -> dict[str, object]:
         if isinstance(payload, Mapping) and isinstance(payload.get("result"), Mapping):
             restored[item.step_id] = dict(payload["result"])
     return restored
-
-
-def _content_free_result(
-    step_id: str, result: Mapping[str, object]
-) -> Mapping[str, object]:
-    if step_id != "verify.request":
-        return result
-    text = str(result.get("text", ""))
-    return {
-        "ok": result.get("ok") is True,
-        "response_sha256": hashlib.sha256(text.encode()).hexdigest(),
-    }
 
 
 def _plan_identity(steps: Sequence[PlanStep], extra: Mapping[str, object]) -> str:

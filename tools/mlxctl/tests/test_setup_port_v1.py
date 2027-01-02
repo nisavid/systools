@@ -183,7 +183,7 @@ class TestSetupOperationPort:
         self.clients = FakeOwner()
         self.supervisor = FakeOwner({"service.start": started("ready")})
         self.verifier = FakeOwner(
-            {"verify.request": {"ok": True, "text": "mlxctl ready"}}
+            {"verify.request": {"ok": True, "text_in": "content"}}
         )
         self.evidence = FakeEvidenceStore()
         self.desired_state = FakeDesiredState()
@@ -361,9 +361,9 @@ class TestSetupOperationPort:
             item.step_id for item in self.evidence.items if item.state == "complete"
         ] == list(step_states(preview))[:-2]
         assert isinstance(result["evidence"], list)
-        verification_evidence = result["evidence"][-1]["detail"]
-        assert "mlxctl ready" not in verification_evidence
-        assert "response_sha256" in verification_evidence
+        assert json.loads(result["evidence"][-1]["detail"]) == {
+            "result": {"ok": True, "text_in": "content"}
+        }
 
     def test_editing_service_identity_or_options_changes_plan_identity(self):
         port = self.port()
@@ -519,6 +519,16 @@ class TestSetupOperationPort:
         calls = [name for name, _parameters in self.supervisor.calls]
         assert calls.count("service.start") == 1
         assert self.verifier.calls == []
+
+    @pytest.mark.parametrize("result", [{"ok": True}, {"ok": False}])
+    def test_setup_fails_when_the_first_request_generates_nothing(self, result):
+        self.verifier = FakeOwner({"verify.request": result})
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError, match="no generated text") as raised:
+            run()
+
+        assert raised.value.code == "setup_interrupted"
 
     def test_interrupted_setup_says_how_to_continue(self):
         self.model = FakeOwner(fail="model.install")

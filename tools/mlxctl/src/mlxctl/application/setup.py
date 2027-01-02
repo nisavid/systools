@@ -976,7 +976,7 @@ class SetupPlanner:
                 {
                     "endpoint": selection.gateway_endpoint,
                     "model": selection.service_route,
-                    "request": "Respond with exactly: mlxctl ready",
+                    "request": "Reply with a short greeting.",
                 },
                 False,
             ),

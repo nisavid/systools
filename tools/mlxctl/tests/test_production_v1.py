@@ -827,7 +827,7 @@ class TestProductionComposition:
             return httpx.Response(
                 200,
                 request=httpx.Request("POST", url),
-                json={"choices": [{"message": {"content": "mlxctl ready"}}]},
+                json={"choices": [{"message": {"content": "Hello!"}}]},
             )
 
         monkeypatch.setattr("mlxctl.infrastructure.production_host.httpx.post", post)
@@ -841,7 +841,7 @@ class TestProductionComposition:
                 {
                     "endpoint": "http://127.0.0.1:8766/v1",
                     "model": "coding",
-                    "request": "Respond with exactly: mlxctl ready",
+                    "request": "Reply with a short greeting.",
                 },
             )
             client_request(
@@ -851,7 +851,7 @@ class TestProductionComposition:
                 credential=credential,
             )
 
-        assert result["text"] == "mlxctl ready"
+        assert result == {"ok": True, "text_in": "content"}
         assert [url for url, _ in calls] == [
             "http://127.0.0.1:8766/v1/chat/completions",
             "http://127.0.0.1:8766/v1/chat/completions",
@@ -931,6 +931,76 @@ class TestProductionComposition:
             assert installations["adopted"].snapshot_path == snapshot
             assert installations["adopted"].provenance.source == "external-adopted"
             assert installations["adopted"].installation_id == f"owner/model@{revision}"
+
+
+class TestGatewayVerification:
+    @staticmethod
+    def _verify(monkeypatch: pytest.MonkeyPatch, **reply) -> Mapping[str, object]:
+        monkeypatch.setattr(
+            "mlxctl.infrastructure.production_host.httpx.post",
+            lambda url, **_options: httpx.Response(
+                200, request=httpx.Request("POST", url), **reply
+            ),
+        )
+        return GatewayVerificationPort().execute(
+            "verify.request",
+            {
+                "endpoint": "http://127.0.0.1:8766/v1",
+                "model": "coding",
+                "request": "Hi",
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("message", "field"),
+        [
+            ({"content": "Hello!"}, "content"),
+            ({"content": "Hello!", "reasoning": "A greeting"}, "content"),
+            ({"content": "Hello!", "reasoning": ["A greeting"]}, "content"),
+            ({"reasoning": "The user wants"}, "reasoning"),
+            ({"content": None, "reasoning": "The user wants"}, "reasoning"),
+            ({"content": " ", "reasoning": "The user wants"}, "reasoning"),
+        ],
+    )
+    def test_accepts_any_generated_text(self, monkeypatch, message, field):
+        result = self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+        assert result == {"ok": True, "text_in": field}
+
+    @pytest.mark.parametrize(
+        "message",
+        [{}, {"content": ""}, {"content": None, "reasoning": " \n"}],
+    )
+    def test_refuses_a_reply_without_text(self, monkeypatch, message):
+        with pytest.raises(
+            RuntimeError, match=r"message\.content and message\.reasoning are both"
+        ):
+            self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+    @pytest.mark.parametrize(
+        ("reply", "missing"),
+        [
+            ({"text": "<html>"}, "it is not JSON"),
+            ({"json": ["Hello!"]}, "it has no choices"),
+            ({"json": {"error": "busy"}}, "it has no choices"),
+            ({"json": {"choices": []}}, "it has no choices"),
+            ({"json": {"choices": ["Hello!"]}}, "its first choice has no message"),
+            ({"json": {"choices": [{}]}}, "its first choice has no message"),
+            (
+                {"json": {"choices": [{"message": {"content": ["Hello!"]}}]}},
+                r"message\.content is not text",
+            ),
+            (
+                {"json": {"choices": [{"message": {"reasoning": ["Hello!"]}}]}},
+                r"message\.reasoning is not text",
+            ),
+        ],
+    )
+    def test_says_what_a_malformed_reply_lacks(self, monkeypatch, reply, missing):
+        with pytest.raises(
+            RuntimeError, match=f"invalid chat-completions response: {missing}"
+        ):
+            self._verify(monkeypatch, **reply)
 
 
 class TestTreeSize:

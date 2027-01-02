@@ -82,7 +82,7 @@ class Mac:
         self.port = free_port()
         self.free_bytes = 200 * GIB
         self.online = True
-        self.reply = "mlxctl ready"
+        self.message: Mapping[str, object] = {"content": "Hello!"}
         self.pressure = "normal"
         self.fail: str | None = None
         self.during: dict[str, Callable[[], object]] = {}
@@ -216,10 +216,10 @@ class Mac:
                 return client.post(
                     url, json=options["json"], headers=options["headers"]
                 )
-        reply = "wrong" if self.fail == "verify.request" else self.reply
+        message = {} if self.fail == "verify.request" else self.message
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": reply}}]},
+            json={"choices": [{"message": message}]},
             request=httpx.Request("POST", url),
         )
 
@@ -753,6 +753,21 @@ def test_removal_works_without_the_model_cache(mac: Mac) -> None:
     assert mac.confirm(removal)["state"] == "complete"
 
 
+@pytest.mark.parametrize("field", ["content", "reasoning"])
+def test_setup_neither_returns_nor_stores_the_generated_text(
+    mac: Mac, field: str
+) -> None:
+    mac.message = {field: "Hi [/INST] there"}
+
+    result = mac.setup()
+
+    assert result["results"]["verify.request"] == {"ok": True, "text_in": field}
+    assert "INST" not in json.dumps(result)
+    stored = [path for path in mac.paths.state_dir.rglob("*") if path.is_file()]
+    assert stored
+    assert not any(b"INST" in path.read_bytes() for path in stored)
+
+
 def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
     mac.setup()
     log = mac.paths.log_dir / "supervisor.log"
@@ -822,7 +837,7 @@ def test_setup_does_not_finish_with_another_gateway_configured(mac: Mac) -> None
 class Upstream(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers["content-length"]))
-        reply = json.dumps({"choices": [{"message": {"content": "mlxctl ready"}}]})
+        reply = json.dumps({"choices": [{"message": {"reasoning": "The user wants"}}]})
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(reply)))
