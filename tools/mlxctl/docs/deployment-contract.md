@@ -57,9 +57,8 @@ run's record, if one does not stop or cannot be identified.
 ## Product removal
 
 `mlxctl remove` drains and stops the services, unregisters the LaunchAgent,
-deletes its file if mlxctl wrote it, removes its client settings, and deletes the
-owned paths below. A rerun plans
-from what is left.
+deletes its file if mlxctl wrote it, removes its client settings, and deletes its
+own files in the folders below. A rerun plans from what is left.
 
 - `mlxd` stops its own Service Runs. If `mlxd` is down, or restarted after a
   running service was deleted from `config.toml`, mlxctl stops the recorded
@@ -80,6 +79,32 @@ from what is left.
   still matches the record. Otherwise it stays, also when an mlxctl version
   without these records installed it. The job is unregistered either way, but
   macOS may register a file that stays again at the next login, inactive.
+
+What removal deletes in the folders:
+
+- It recognizes each file by the name that mlxctl gives it, and the configuration,
+  database, and token also by their content. Everything else stays, as does a
+  link. A folder is deleted only if it is empty.
+- A Runtime Installation is deleted whole if its ownership marker is valid. So is
+  an unfinished one: a folder that the current user owns, not a link, directly in
+  `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
+  Any other folder there stays.
+- Logs are deleted by name: `supervisor.log`, `<service>.log` for each service that
+  is configured or has a recorded run, and their rotated files. In a shared log
+  folder, that includes a file of the same name from another program.
+- The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
+  and everything in the `kept` list stay, even inside one of the folders.
+- If `config.toml` is not a valid mlxctl configuration, removal fails with
+  `invalid_config` and changes nothing. The message names the file and the
+  environment variable that sets its folder.
+
+The plan's `removes` list has an entry for each folder, with the path and size of
+each item. Its `stays` list has an entry for each folder and reason, with `count`,
+up to five `names`, and a `note` on the folder's mode. The result repeats `stays`
+with what is left. The confirmation covers the folders, the configuration and its
+journal, the database, the token, Runtime Installations, and logs: if one appears
+or goes, the plan has changed and needs a new confirmation. It does not cover
+sizes, files that come and go such as locks, or what stays.
 
 Removal that leaves something is still complete and exits with status 0. The
 result has a `kept` list, which is empty if nothing stays. Each entry has `what`,

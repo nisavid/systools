@@ -179,7 +179,10 @@ because a thinking model can reach the token limit before it answers. Setup
 accepts only a run that has the service's current configuration. The Supervisor
 reports that, or why it cannot tell, when it is asked to start a service that
 already runs. Product removal itself plans from what is registered, running, and
-configured.
+configured, and from the files that it recognizes in mlxctl's folders. The plan,
+the deletion, and the tests use one table of those files,
+`src/mlxctl/infrastructure/owned_files.py`, so a new file that mlxctl writes needs
+a rule there.
 
 Draining and stopping a service, and stopping the Supervisor, use the service
 stored with its live Service Run once `config.toml` no longer defines it. So a

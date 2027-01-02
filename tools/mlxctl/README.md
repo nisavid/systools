@@ -439,6 +439,23 @@ Face cache.
 mlxctl remove
 ```
 
+mlxctl deletes only files that it recognizes as its own, and a folder only if
+that leaves it empty. The plan lists them under `Deletes`. What mlxctl leaves in
+its folders is under `Stays`, with the reason:
+
+- A file that mlxctl does not recognize keeps its folder. Often that is only a
+  `.DS_Store` from Finder. It does no harm, and you can delete the folder
+  yourself.
+- A folder in `runtimes/` without a valid ownership marker stays, because mlxctl
+  cannot tell that it made it. An install that was cut off can leave one.
+- mlxctl set its folders to mode `0700`, so only you can open them, and did not
+  record the earlier mode. If a folder that stays should be open to others, change
+  its mode with `chmod`.
+
+If `config.toml` is not a valid mlxctl configuration, for example because
+`MLXCTL_CONFIG_DIR` names another program's folder, removal stops and deletes
+nothing. The message names the file and the setting that points there.
+
 mlxctl deletes its state only when the process of every recorded Service Run is
 gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
 mlxctl stops it, provided that the process ID, start time, and owner all match
@@ -503,8 +520,13 @@ If you set one of these variables, or an `XDG_*_HOME` variable, use a full path
 that starts with `/`, because `mlxctl remove` refuses an empty value, a relative
 path, and a `~` that your shell did not expand.
 
-mlxctl creates owned directories with mode `0700`. Runtime and model content,
-state, logs, and client ownership evidence do not belong in Git.
+Give mlxctl folders of its own. It sets each of them to mode `0700`, also one that
+existed before. A shared log folder is a poor idea: mlxctl writes to
+`supervisor.log` and to a log named after each Inference Service, such as
+`coding.log`, and `mlxctl remove` deletes the files with those names, whoever made
+them.
+
+Runtime and model content, state, logs, and client ownership evidence do not belong in Git.
 
 For launchd and deployment-tool integration, see
 [`docs/deployment-contract.md`](docs/deployment-contract.md). For the resource
