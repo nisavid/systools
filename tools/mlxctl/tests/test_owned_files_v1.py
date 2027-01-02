@@ -11,6 +11,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1038,7 +1039,48 @@ def test_the_configuration_stays_while_it_protects_an_adopted_folder(
     assert [path.name for path in paths.config_dir.iterdir()] == ["config.toml"]
 
 
-@pytest.mark.parametrize("place", ["data/models/mine", "data/runtimes/mine", "other"])
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "runtimes/optiq-1",
+        "runtimes/optiq-1/bin",
+        f"runtimes/.optiq-1.staging-{TOKEN}/bin",
+        "runtimes/mine",
+        "runtimes",
+        ".",
+        "moved/optiq-2/bin",
+        f"moved/.optiq-2.staging-{TOKEN}/bin",
+    ],
+)
+def test_an_adopted_folder_survives_removals_with_different_data_folders(
+    paths: MlxctlPaths, home: Path, inside: str
+) -> None:
+    fill(paths)
+    earlier = replace(paths, data_dir=home / "earlier")
+    install(earlier)
+    unfinished(earlier)
+    (earlier.runtime_dir / "mine").mkdir()
+    # Nothing but the marker, or the name, says what these are.
+    moved = earlier.data_dir / "moved"
+    (moved / f".optiq-2.staging-{TOKEN}/bin").mkdir(parents=True)
+    marked = install(earlier, "optiq-2")
+    marked.rename(moved / "optiq-2")
+    marker = moved / "optiq-2/.mlxctl-runtime-owner.json"
+    content = json.loads(marker.read_text())
+    marker.write_text(json.dumps({**content, "root": str(moved / "optiq-2")}))
+    adopted = (earlier.data_dir / inside).resolve()
+    before = sorted(adopted.rglob("*"))
+
+    remove(files := owned(paths, adopted=[adopted]))
+
+    reason, shown = stays(files)[str(paths.config_dir)]
+    assert shown == ("config.toml",)
+    assert f"that {adopted} is adopted" in reason
+    remove(owned(earlier, adopted=[adopted]))
+    assert sorted(adopted.rglob("*")) == before
+
+
+@pytest.mark.parametrize("place", ["data/models/mine", "other"])
 def test_the_configuration_goes_if_mlxctl_would_leave_the_adopted_folder_anyway(
     paths: MlxctlPaths, home: Path, place: str
 ) -> None:

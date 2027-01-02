@@ -1266,7 +1266,7 @@ def test_setup_restores_what_a_partial_deletion_removed(
             unlink(".mlxctl-runtime-owner.json", dir_fd=dir_fd)
         raise OSError("the folder is in use")
 
-    def fail_at_database(path: str, **options: Any) -> None:
+    def fail_at_database(path: Any, **options: Any) -> None:
         if str(path).startswith(f".{mac.paths.state_db.name}.") and failures:
             raise failures.pop()
         unlink(path, **options)

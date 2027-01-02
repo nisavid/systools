@@ -386,6 +386,17 @@ class Protection:
         return next(filter(None, map(self._around.get, identities)), None)
 
 
+def _looks_managed(path: Path) -> bool:
+    """Say whether a path is, is in, or holds what can pass for an installation."""
+
+    return os.path.isdir(path / "runtimes") or any(
+        holder.name.casefold() == "runtimes"
+        or _UNFINISHED.fullmatch(holder.name) is not None
+        or _installation_problem(holder) is None
+        for holder in _holders(path)
+    )
+
+
 @contextmanager
 def _opened(
     folder: Path, *, follow: bool = False, within: int | None = None
@@ -446,6 +457,7 @@ class OwnedFiles:
             (*protected, *adopted, *((clients,) if self._has_records else ()))
         )
         self._adopted = Protection(adopted)
+        self._adopted_paths = tuple(adopted)
 
     def listing(self) -> Listing:
         folders = self._folders()
@@ -664,9 +676,16 @@ class OwnedFiles:
         """Say why the configuration must stay, if only it protects something.
 
         Without it, a later removal would not know that a path is adopted, and would
-        delete what it now leaves.
+        delete what it now leaves. That removal can have other folders than this one,
+        so where an adopted path lies now does not matter, only what it looks like.
         """
 
+        for adopted in self._adopted_paths:
+            if _looks_managed(adopted):
+                return (
+                    f"Only this file says that {adopted} is adopted. Without it, a "
+                    "later removal could delete that folder as mlxctl's own."
+                )
         for folder in self._folders().values():
             for name in sorted(os.listdir(folder.path)):
                 path = folder.path / name
