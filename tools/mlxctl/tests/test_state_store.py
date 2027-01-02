@@ -279,3 +279,23 @@ def test_a_locked_database_is_reported_as_in_use(
 
     assert written.value.code == "database_busy"
     OperationalStateStore(path)
+
+
+@pytest.mark.parametrize("closed", ["file", "unreadable file", "folder"])
+def test_missing_permissions_are_not_reported_as_another_program(
+    tmp_path: Path, closed: str
+) -> None:
+    path = tmp_path / "state" / "state.sqlite3"
+    OperationalStateStore(path)
+    target = path.parent if closed == "folder" else path
+    mode = {"file": 0o400, "unreadable file": 0, "folder": 0o500}[closed]
+    target.chmod(mode)
+    try:
+        with pytest.raises(ApplicationError) as raised:
+            OperationalStateStore(path)
+        assert stat.S_IMODE(target.stat().st_mode) == mode
+    finally:
+        target.chmod(0o700)
+
+    assert raised.value.code == "database_permissions"
+    assert str(path) in raised.value.message

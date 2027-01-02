@@ -303,7 +303,7 @@ class OperationalStateStore:
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        with _naming_a_busy_database(self._path):
+        with _explaining_refusals(self._path):
             connection = self._connect()
             try:
                 with connection:
@@ -336,6 +336,8 @@ def _validate_files(database: Path, *, chmod: bool = False) -> None:
             )
         except FileNotFoundError:
             continue
+        except PermissionError as error:
+            raise _no_permission(path, error) from error
         try:
             metadata = os.fstat(descriptor)
             if not stat.S_ISREG(metadata.st_mode):
@@ -363,22 +365,37 @@ def check_existing_database(path: Path) -> None:
 
 
 @contextmanager
-def _naming_a_busy_database(path: Path) -> Generator[None, None, None]:
-    """Say that a database is in use, which says nothing about whose it is."""
+def _explaining_refusals(path: Path) -> Generator[None, None, None]:
+    """Tell a database that is in use, or closed to mlxctl, from a foreign one."""
 
     try:
         yield
     except sqlite3.OperationalError as error:
         # The low byte is the error, and the rest says more about it.
-        if getattr(error, "sqlite_errorcode", 0) & 0xFF not in {
-            sqlite3.SQLITE_BUSY,
-            sqlite3.SQLITE_LOCKED,
+        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+        if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise ApplicationError(
+                "database_busy",
+                f"{path} is in use: another process has locked it. Try again in a "
+                "moment.",
+            ) from error
+        if code in {
+            sqlite3.SQLITE_PERM,
+            sqlite3.SQLITE_READONLY,
+            sqlite3.SQLITE_CANTOPEN,
         }:
-            raise
-        raise ApplicationError(
-            "database_busy",
-            f"{path} is in use: another process has locked it. Try again in a moment.",
-        ) from error
+            raise _no_permission(path, error) from error
+        raise
+
+
+def _no_permission(path: Path, error: Exception) -> ApplicationError:
+    reason = getattr(error, "strerror", None) or error
+    return ApplicationError(
+        "database_permissions",
+        f"mlxctl cannot open {path} for writing ({reason}). Check the permissions of "
+        "the file and its folder: you must be able to read and write both. mlxctl "
+        "uses mode 0600 for the file and 0700 for the folder.",
+    )
 
 
 def owns_database(path: Path) -> bool:
@@ -420,7 +437,7 @@ def _own_tables() -> Mapping[str, object]:
 def _tables(path: Path) -> Mapping[str, object]:
     uri = f"{path.absolute().as_uri()}?mode=rw"
     with (
-        _naming_a_busy_database(path),
+        _explaining_refusals(path),
         closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS)) as connection,
     ):
         return _describe(connection)
@@ -516,11 +533,14 @@ def _prepare_private_directory(path: Path) -> None:
 
 
 def _open_private_file(path: Path, flags: int) -> int:
-    descriptor = os.open(
-        path,
-        flags | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
+    try:
+        descriptor = os.open(
+            path,
+            flags | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except PermissionError as error:
+        raise _no_permission(path, error) from error
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
