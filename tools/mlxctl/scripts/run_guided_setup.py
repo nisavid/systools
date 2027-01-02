@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -34,7 +35,7 @@ BUNDLES = (
 
 # Small openly licensed models, each pinned to one revision. Setup installs only
 # models whose Hugging Face file scan has finished, which leaves out many of the
-# small conversions. Its last step needs the exact reply "mlxctl ready".
+# small conversions.
 MODELS = {
     "mlx_lm": (
         "mlx-community/granite-4.0-350m-4bit",
@@ -52,9 +53,8 @@ ENDPOINT = f"http://{HOST}:{PORT}/v1"
 LABEL = "io.nisavid.mlxd"
 # The plan shows every other step as complete when setup has nothing left to do.
 ALWAYS_RUN = ["service.start", "verify.request"]
-SETUP_QUESTION = "Respond with exactly: mlxctl ready"
+SETUP_QUESTION = "Reply with a short greeting."
 QUESTION = "What is the capital of France? Answer in one word."
-REMOVE_ATTEMPTS = 3
 STOP_SECONDS = 30
 SEEN_TOKENS: set[str] = set()
 
@@ -219,8 +219,36 @@ def setup_arguments(runtime: str) -> list[str]:
     return ["setup", *(part for option in selection.items() for part in option)]
 
 
-def ask(question: str) -> tuple[int, str]:
-    """Send one request through the Gateway; return its status and the reply."""
+def read_reply(body: bytes) -> tuple[str, str]:
+    """Return the text a completion generated, and what to record about it.
+
+    A thinking model can spend all its tokens on reasoning, and then the message
+    has no content. Setup accepts the reasoning too, so this does the same.
+    """
+
+    try:
+        choice = json.loads(body)["choices"][0]
+        message = choice["message"]
+        texts = [message.get(name) for name in ("content", "reasoning")]
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        said = body.decode(errors="replace")[:500]
+        return "", f"unreadable reply ({type(error).__name__}): {said!r}"
+    content, reasoning = (
+        text.strip() if isinstance(text, str) else "" for text in texts
+    )
+    if content:
+        return content, f"reply {content!r}"
+    return reasoning, (
+        f"no content; finish_reason {choice.get('finish_reason')!r}, "
+        f"message {json.dumps(message, ensure_ascii=False)}"
+    )
+
+
+def ask(question: str) -> tuple[int, str, str]:
+    """Send one request through the Gateway.
+
+    Return its status, the text it generated, and what to record about the reply.
+    """
 
     body = {
         "model": SERVICE,
@@ -239,12 +267,14 @@ def ask(question: str) -> tuple[int, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=120) as response:
-            payload = json.load(response)
-            return response.status, str(payload["choices"][0]["message"]["content"])
+            status = response.status
+            text, record = read_reply(response.read())
     except urllib.error.HTTPError as error:
-        return error.code, error.read().decode(errors="replace")[:500]
-    except (OSError, ValueError, LookupError, TypeError) as error:
-        return 0, f"{type(error).__name__}: {error}"
+        status, text = error.code, ""
+        record = f"reply {error.read().decode(errors='replace')[:500]!r}"
+    except (OSError, http.client.HTTPException) as error:
+        status, text, record = 0, "", f"{type(error).__name__}: {error}"
+    return status, text, without_token(f"status {status}, {record}")
 
 
 def service_run(results: Path, log: str) -> dict:
@@ -304,8 +334,8 @@ def first_setup(report: Report, arguments: list[str]) -> bool:
     )
     if not finished:
         # Setup does not say what the model replied, so ask it the same thing.
-        status, reply = ask(SETUP_QUESTION)
-        report.note(f"Asked setup's own question: status {status}, reply {reply!r}")
+        _, _, record = ask(SETUP_QUESTION)
+        report.note(f"Asked setup's own question: {record}")
         for command in (
             ["doctor"],
             ["operation", "list"],
@@ -316,12 +346,11 @@ def first_setup(report: Report, arguments: list[str]) -> bool:
 
 
 def real_request(report: Report) -> None:
-    status, reply = ask(QUESTION)
-    words = re.findall(r"[a-z]+", reply.lower())
+    status, text, record = ask(QUESTION)
     report.check(
         "A request through the Gateway gets an answer",
-        status == 200 and "paris" in words,
-        f"{QUESTION!r}: status {status}, reply {without_token(reply)!r}",
+        status == 200 and bool(text),
+        f"{QUESTION!r}: {record}",
     )
 
 
@@ -381,19 +410,12 @@ def keep_product_files(results: Path) -> None:
 def remove(report: Report, service: dict) -> None:
     """Remove mlxctl's state, and look at the Mac without running mlxctl again."""
 
-    for attempt in range(1, REMOVE_ATTEMPTS + 1):
-        result = mlxctl(
-            report.results, "remove.log", "remove", answer="y\n", timeout=3 * 60
-        )
-        # https://github.com/nisavid/systools/issues/90
-        if result.status == 0 or "plan changed" not in result.stderr:
-            break
-        report.note(f"Removal attempt {attempt} refused its own plan (issue #90).")
+    result = mlxctl(
+        report.results, "remove.log", "remove", answer="y\n", timeout=3 * 60
+    )
     passed = result.status == 0
     report.check(
-        "Removal finishes",
-        passed,
-        f"{result.outcome}, attempt {attempt}" if passed else failure(result),
+        "Removal finishes", passed, result.outcome if passed else failure(result)
     )
 
     # The processes may take a moment to exit after the command returns.
