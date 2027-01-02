@@ -15,7 +15,8 @@ is the only one sent to a freshly started server. All requests use
 temperature 0. Nothing is downloaded.
 
 The results go to standard output, to <out>/summary.md and <out>/results.json,
-and to $GITHUB_STEP_SUMMARY when it is set. Server logs are in <out>/logs.
+and to $GITHUB_STEP_SUMMARY when it is set. The files are written again after
+every case. Server logs are in <out>/logs.
 The exit status is 0 whatever the cases show; it is not 0 only when the script
 itself fails.
 """
@@ -119,8 +120,10 @@ def make_models(out: Path) -> tuple[Path, Path, list[Path]]:
         folder.mkdir(parents=True)
         mx.random.seed(seed)
         model = module.Model(module.ModelArgs.from_dict(config))
-        # Larger weights spread the scores, so the best token is never a near
-        # tie. A zero row for token 0 keeps the model from ending early.
+        # Larger weights spread the scores of the tokens, which should make near
+        # ties rare; the controls check that batching and a reused prompt do not
+        # change the answers by themselves. A zero row for token 0 is there to
+        # keep the model from ending early.
         model.update(tree_map(lambda w: w * 3 if w.ndim > 1 else w, model.parameters()))
         table = mx.array(model.model.embed_tokens.weight)
         table[0] = 0
@@ -321,9 +324,13 @@ class Server:
 
     def stop(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGKILL):
+            if self.process.poll() is not None:
+                return
             try:
                 os.killpg(self.process.pid, sig)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # It has just exited. macOS reports a group that holds only an
+                # exited process as PermissionError.
                 pass
             try:
                 self.process.wait(STOP_TIMEOUT)
@@ -570,6 +577,11 @@ def case_a(lab: Lab, name: str, result: Result) -> None:
     verdict_from_rows(result)
 
 
+def cached_after_first(answers: list[Answer]) -> str:
+    counts = [a.cached_tokens for a in answers[1:]]
+    return ", ".join("not reported" if c is None else str(c) for c in counts)
+
+
 def case_b(lab: Lab, name: str, result: Result) -> None:
     def alone(prompt: str, choice: str | None) -> list[str]:
         return lab.alone(prompt, SHORT_TOKENS, choice, name).tokens
@@ -594,6 +606,11 @@ def case_b(lab: Lab, name: str, result: Result) -> None:
         "expected answers",
         all(a.tokens == alone(p, c) for a, (p, c) in zip(got, same_choice)),
     )
+    result.control(
+        "in that run, requests 2 to 4 each reused cached prompt tokens "
+        f"({cached_after_first(got)})",
+        all(a.cached_tokens for a in got[1:]),
+    )
     if not result.controls_passed():
         return
 
@@ -611,15 +628,38 @@ def case_b(lab: Lab, name: str, result: Result) -> None:
             )
         )
     verdict_from_rows(result)
+    if not all(a.cached_tokens for a in got[1:]):
+        result.verdict = INCONCLUSIVE
+        result.reason += (
+            ", but requests 2 to 4 did not all reuse cached prompt tokens "
+            f"({cached_after_first(got)}), so this does not test the reuse of a "
+            "prompt beginning between adapters"
+        )
 
 
 STREAMED = re.compile(r"\[moe_stream\] swapped (\d+) expert projections")
+COMPLAINT = re.compile(r"warn|error|fail|skip|ignor|not support|unsupported", re.I)
+STREAMING_NOTE = (
+    "In mlx-optiq 0.9.6, the docstring of `install_streaming_experts` in "
+    '`optiq/serve.py` says that streaming applies when "no adapter/draft model is '
+    'requested, which streaming does not support". This case checks what the '
+    "server does when it gets `--stream-experts` and `--adapter` together, and "
+    "then a request that names an adapter."
+)
+
+
+def adapter_complaints(log: str) -> list[str]:
+    """Log lines that could tell the user about a problem with adapters."""
+    lines = (re.sub(r"\S*/\S*", "", line) for line in log.splitlines())
+    return [x for x in lines if "adapter" in x.lower() and COMPLAINT.search(x)]
 
 
 def case_c(lab: Lab, name: str, result: Result) -> None:
     answers: dict[tuple[bool, str | None], list[str]] = {}
     mounted: dict[bool, dict[str, int]] = {}
     swapped, loads = [], {}
+    complaints: list[str] = []
+    result.facts.append(STREAMING_NOTE)
     for stream in (False, True):
         for choice in (None, *ADAPTERS):
             mode = "streamed" if stream else "resident"
@@ -630,7 +670,9 @@ def case_c(lab: Lab, name: str, result: Result) -> None:
                 answers[stream, choice] = answer.tokens
                 mounted[stream] = server.mounted_layers()
             if stream:
-                found = STREAMED.search(server.log.read_text(errors="replace"))
+                log = server.log.read_text(errors="replace")
+                complaints += adapter_complaints(log)
+                found = STREAMED.search(log)
                 swapped.append(int(found[1]) if found else 0)
                 loads[choice] = server.normal_loads()
 
@@ -670,6 +712,18 @@ def case_c(lab: Lab, name: str, result: Result) -> None:
             )
         )
     verdict_from_rows(result)
+    dropped = [c for c in ADAPTERS if answers[True, c] == answers[True, None]]
+    if dropped:
+        result.facts.append(
+            "The server accepted both options and the request for "
+            f"{' and '.join(f'`{c}`' for c in dropped)}, and answered with HTTP 200 "
+            "and the answer of the model without an adapter. Its log "
+            + (
+                "has these lines about adapters: " + "; ".join(complaints)
+                if complaints
+                else "has no warning or error about adapters."
+            )
+        )
     if result.verdict == NOT_REPRODUCED and any(
         loads[c] > loads[None] for c in ADAPTERS
     ):
@@ -717,7 +771,13 @@ def excerpts(row: Row) -> tuple[str, str]:
     )
 
 
-def report(found: dict[str, str], results: list[Result], send_model: bool) -> str:
+def report(
+    found: dict[str, str],
+    results: list[Result],
+    send_model: bool,
+    planned: int,
+    failure: str | None,
+) -> str:
     lines = [
         f"# LoRA adapters in `optiq serve` {found['mlx-optiq']}",
         "",
@@ -728,6 +788,9 @@ def report(found: dict[str, str], results: list[Result], send_model: bool) -> st
             if send_model
             else "have no `model` field."
         ),
+        "",
+        f"Finished: {len(results)} of {planned} runs (each case runs once for each "
+        "request field)." + (f" **The script failed:** {failure}" if failure else ""),
         "",
         "| Case | Request field | Result | Detail |",
         "| --- | --- | --- | --- |",
@@ -760,6 +823,28 @@ def report(found: dict[str, str], results: list[Result], send_model: bool) -> st
     return "\n".join(lines) + "\n"
 
 
+def as_data(result: Result) -> dict:
+    return {
+        "case": result.case,
+        "title": CASES[result.case][0],
+        "field": result.field,
+        "verdict": result.verdict,
+        "reason": result.reason,
+        "controls": [{"control": t, "passed": ok} for t, ok in result.controls],
+        "facts": result.facts,
+        "requests": [
+            {
+                "request": row.request,
+                "expected": " ".join(row.expected),
+                "observed": " ".join(row.observed),
+                "same": row.same,
+                "note": row.note,
+            }
+            for row in result.rows
+        ],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -789,15 +874,40 @@ def main() -> int:
         parser.error(f"{args.out} exists already; remove it or choose another --out")
     out.mkdir(parents=True)
 
+    # Stop the running server and keep the results when the job is cancelled.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped by SIGTERM"))
+
     found = versions()
     for name, version in found.items():
         say(f"{name}: {version}")
-    say("making the models and adapters")
-    lab = Lab(out, args.send_model)
+    runs = [(case, name) for case in args.case or CASES for name in FIELDS]
+    results: list[Result] = []
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    before = ""
+    if step_summary and Path(step_summary).exists():
+        before = Path(step_summary).read_text()
 
-    results = []
-    for case in args.case or CASES:
-        for field_name in FIELDS:
+    def save(failure: str | None = None) -> str:
+        """Write everything known so far; called again after every run."""
+        text = report(found, results, args.send_model, len(runs), failure)
+        (out / "summary.md").write_text(text)
+        data = {
+            "versions": found,
+            "model_field_sent": args.send_model,
+            "runs_planned": len(runs),
+            "script_failure": failure,
+            "results": [as_data(r) for r in results],
+        }
+        (out / "results.json").write_text(json.dumps(data, indent=2) + "\n")
+        if step_summary:
+            Path(step_summary).write_text(before + text)
+        return text
+
+    try:
+        save()
+        say("making the models and adapters")
+        lab = Lab(out, args.send_model)
+        for case, field_name in runs:
             say(f"case {case}, field {field_name!r}")
             result = Result(case, field_name)
             try:
@@ -806,46 +916,10 @@ def main() -> int:
                 result.verdict, result.reason = INCONCLUSIVE, str(problem)
             say(f"  {result.verdict}: {result.reason}")
             results.append(result)
-
-    text = report(found, results, args.send_model)
-    (out / "summary.md").write_text(text)
-    (out / "results.json").write_text(
-        json.dumps(
-            {
-                "versions": found,
-                "model_field_sent": args.send_model,
-                "results": [
-                    {
-                        "case": r.case,
-                        "title": CASES[r.case][0],
-                        "field": r.field,
-                        "verdict": r.verdict,
-                        "reason": r.reason,
-                        "controls": [
-                            {"control": t, "passed": ok} for t, ok in r.controls
-                        ],
-                        "facts": r.facts,
-                        "requests": [
-                            {
-                                "request": row.request,
-                                "expected": " ".join(row.expected),
-                                "observed": " ".join(row.observed),
-                                "same": row.same,
-                                "note": row.note,
-                            }
-                            for row in r.rows
-                        ],
-                    }
-                    for r in results
-                ],
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(step_summary, "a") as file:
-            file.write(text)
+            text = save()
+    except BaseException as error:
+        save(f"{type(error).__name__}: {error}")
+        raise
     say("")
     say(text)
     return 0

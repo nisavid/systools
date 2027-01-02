@@ -1,7 +1,8 @@
-# `optiq serve`: a request can get an answer made with another request's adapter
+# `optiq serve`: does each request get its own LoRA adapter?
 
 `repro.py` checks whether `optiq serve` applies the LoRA adapter that each
-request asks for, and no other. It makes its own tiny models with random
+request asks for, and no other: when requests overlap, when their prompts begin
+the same way, and with expert streaming. It makes its own tiny models with random
 weights, a tokenizer and two LoRA adapters, so it downloads no model and needs
 little memory.
 
@@ -52,12 +53,24 @@ answers, that overlapping requests or a reused prompt beginning do not change
 the answers by themselves, and, for case C, that the server log says the experts
 are streamed. If a control fails, the result is `inconclusive`. So is case C when
 a request with an adapter makes the server load the model again without
-streaming.
+streaming, and case B when the server does not report that it reused cached
+prompt tokens.
+
+### About case C
+
+In `mlx-optiq` 0.9.6, the docstring of `install_streaming_experts` in
+`optiq/serve.py` says that streaming applies when "no adapter/draft model is
+requested, which streaming does not support". So the two are not meant to work
+together. From reading the code, though, the server seems to accept
+`--stream-experts on` and `--adapter` together, accept a request that names an
+adapter, and answer it without the adapter and without an error. Case C checks
+whether that happens. A clear error, at startup or for the request, would also
+solve it.
 
 ## Results
 
 The script prints a table with `reproduced`, `not reproduced` or `inconclusive`
 for each case and field, and the expected and observed answers side by side. It
 also writes `summary.md`, `results.json` and the log of every server to
-`optiq-adapter-results/`. The exit status is 0 whatever the result is, and not 0
+`optiq-adapter-results/`, and updates the first two after every case. The exit status is 0 whatever the result is, and not 0
 only if the script itself fails.
