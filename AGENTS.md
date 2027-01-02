@@ -56,7 +56,10 @@ Conventional Commit policy enforced by `cog.toml` and the repository hooks.
 ### Issue tracker
 
 Track repository work in `nisavid/systools` GitHub Issues. Read
-`docs/agents/issue-tracker.md` before ticket operations.
+`docs/agents/issue-tracker.md` before ticket operations and before writing issue
+or pull request text.
+
+An issue's Linear status is part of the work. Update it in the same step when you mark an issue ready, start, stop, hand over, open a pull request, mark one ready for review, turn one back to draft, merge or close one, or finish, and when you find the issue blocked. `docs/agents/issue-tracker.md` says which status to set and how.
 
 ### Triage labels
 
