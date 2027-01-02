@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import plistlib
 import shutil
@@ -20,7 +21,9 @@ import httpx
 import psutil
 import pytest
 from huggingface_hub import scan_cache_dir
+from typer.testing import CliRunner
 
+from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.dispatch import Dispatcher as OperationDispatcher
@@ -66,6 +69,7 @@ from mlxctl.infrastructure.production_host import (
 from mlxctl.infrastructure.recorded_runs import RecordedRuns
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import ExactRevisionModelSecurity
+from mlxctl.interfaces.cli import build_cli
 
 
 class _Port:
@@ -574,16 +578,25 @@ class TestProductionComposition:
                 "path": str(snapshot),
             }
 
-            with pytest.raises(Exception, match="mlxctl-owned"):
-                local.application.dispatcher.preview(
-                    OperationRequest("model.adopt", parameters)
-                )
-
             runtime = {"runtime": "optiq", "path": str(snapshot)}
-            with pytest.raises(Exception, match="mlxctl-owned"):
-                local.application.dispatcher.preview(
-                    OperationRequest("runtime.adopt", runtime)
-                )
+            cli = build_cli(
+                local.application.dispatcher,
+                build_operation_catalogue(),
+                tui_launcher=lambda: 0,
+            )
+            for arguments in (
+                ["model", "adopt", "owner/model", "--revision", "a" * 40],
+                ["runtime", "adopt", "optiq"],
+            ):
+                command = [*arguments, "--path", str(snapshot), "--yes"]
+                shown = CliRunner().invoke(cli, command)
+                assert isinstance(shown.exception, SystemExit)
+                assert "mlxctl-owned" in shown.output
+                answer = CliRunner().invoke(cli, [*command, "--json"])
+                assert answer.exit_code != 0
+                error = json.loads(answer.output)["error"]
+                assert error["code"] == "adoption_refused"
+                assert "mlxctl-owned" in error["message"]
 
             daemon = compose_daemon(paths=paths, home=root)
             router = daemon._router_factory(lambda: None)

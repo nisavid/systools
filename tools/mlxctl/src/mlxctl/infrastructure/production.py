@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -101,6 +102,7 @@ from mlxctl.infrastructure.supply_ports import (
     ExactRevisionModelSecurity,
     ModelSupplyPort,
     RuntimeSupplyPort,
+    SupplyPortError,
     inspect_adopted_snapshot,
     refuse_owned_runtime,
     verify_adopted_snapshot,
@@ -123,6 +125,16 @@ class OperationOwner(Protocol):
     def execute(
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]: ...
+
+
+@contextmanager
+def _reporting_refused_adoption() -> Generator[None, None, None]:
+    """Let the command line report a refusal in the preview like any other error."""
+
+    try:
+        yield
+    except SupplyPortError as error:
+        raise ApplicationError("adoption_refused", str(error)) from error
 
 
 class _LocalModelSupply:
@@ -151,14 +163,15 @@ class _LocalModelSupply:
         return self._supply.resolve(repo_id, revision, offline=offline)
 
     def inspect_adoption(self, path: str):
-        return inspect_adopted_snapshot(
-            path,
-            forbidden_roots=self._adoption_forbidden_roots,
-            cached_roots=tuple(
-                revision.snapshot_path
-                for revision in self._supply.inventory().revisions
-            ),
-        )
+        with _reporting_refused_adoption():
+            return inspect_adopted_snapshot(
+                path,
+                forbidden_roots=self._adoption_forbidden_roots,
+                cached_roots=tuple(
+                    revision.snapshot_path
+                    for revision in self._supply.inventory().revisions
+                ),
+            )
 
     def verify(self, installation: ModelInstallation):
         if installation.provenance.source == "external-adopted":
@@ -227,7 +240,8 @@ class _LocalRuntimeSupply:
         self._adoption_forbidden_roots = adoption_forbidden_roots
 
     def check_adoption(self, path: str) -> None:
-        refuse_owned_runtime(path, self._adoption_forbidden_roots)
+        with _reporting_refused_adoption():
+            refuse_owned_runtime(path, self._adoption_forbidden_roots)
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
