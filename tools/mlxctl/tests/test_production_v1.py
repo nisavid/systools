@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import plistlib
+import shutil
 import socket
 import stat
 import tempfile
@@ -56,6 +58,7 @@ from mlxctl.infrastructure.production_host import (
     default_sampling,
     removal_inventory,
     resolve_uv,
+    tree_size,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import ExactRevisionModelSecurity
@@ -928,6 +931,41 @@ class TestProductionComposition:
             assert installations["adopted"].snapshot_path == snapshot
             assert installations["adopted"].provenance.source == "external-adopted"
             assert installations["adopted"].installation_id == f"owner/model@{revision}"
+
+
+class TestTreeSize:
+    def test_counts_regular_files_and_not_what_links_point_at(self, tmp_path: Path):
+        root = tmp_path / "logs"
+        (root / "old").mkdir(parents=True)
+        (root / "supervisor.log").write_bytes(b"12345")
+        (root / "old/supervisor.log").write_bytes(b"123")
+        (tmp_path / "elsewhere").write_bytes(b"1234567")
+        (root / "link").symlink_to(tmp_path / "elsewhere")
+        (tmp_path / "linked").symlink_to(root)
+
+        assert tree_size(root) == 8
+        assert tree_size(root / "supervisor.log") == 5
+        assert tree_size(tmp_path / "linked") == 0
+        assert tree_size(tmp_path / "missing") == 0
+
+    def test_skips_files_and_folders_that_disappear_while_it_counts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (tmp_path / "rotated").mkdir()
+        (tmp_path / "rotated/supervisor.log").write_bytes(b"123")
+        (tmp_path / "state.sqlite3-journal").write_bytes(b"1234567")
+        (tmp_path / "supervisor.log").write_bytes(b"12345")
+        walk = os.walk
+
+        def walk_while_files_disappear(root):
+            for entry in walk(root):
+                shutil.rmtree(tmp_path / "rotated")
+                (tmp_path / "state.sqlite3-journal").unlink()
+                yield entry
+
+        monkeypatch.setattr(os, "walk", walk_while_files_disappear)
+
+        assert tree_size(tmp_path) == 5
 
 
 class _FakeRouter(_Port):

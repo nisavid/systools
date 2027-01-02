@@ -529,13 +529,13 @@ class SetupOperationPort:
             raise
 
     def _removal_preview(self, plan: RemovalPlan) -> Mapping[str, object]:
+        # Logs and the shared model cache can grow between the preview and the
+        # confirmation, so the size estimates are shown but not identified.
         identity = _plan_identity(
             plan.steps,
             {
                 "references": plan.references,
-                "freed_bytes_estimate": plan.freed_bytes_estimate,
                 "retained_paths": plan.retained_paths,
-                "retained_bytes_estimate": plan.retained_bytes_estimate,
                 "retained_settings": plan.retained_settings,
             },
         )

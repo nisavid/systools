@@ -774,6 +774,50 @@ class TestSetupOperationPort:
         assert state_remove[1]["paths"] == self.inventory.product_owned_paths
         assert self.inventory.shared_cache_paths[0] not in state_remove[1]["paths"]
 
+    def test_removal_goes_ahead_when_only_the_size_estimates_changed(self):
+        port = self.port()
+        preview = port.preview_removal()
+        assert preview["freed_bytes_estimate"] == 2 * GIB
+        assert preview["retained_bytes_estimate"] == 40 * GIB
+
+        self.inventory = replace(
+            self.inventory,
+            product_owned_bytes=2 * GIB + 1,
+            shared_cache_bytes=41 * GIB,
+        )
+        result = port.remove(
+            {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}
+        )
+
+        assert result["state"] == "complete"
+        assert result["freed_bytes_estimate"] == 2 * GIB + 1
+        assert result["retained_bytes_estimate"] == 41 * GIB
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"registered": False},
+            {"running_services": ("coding", "chat")},
+            {"product_owned_paths": ("~/.config/mlxctl", "~/elsewhere")},
+            {"references": {"~/.local/state/mlxctl": ("coding",)}},
+            {"shared_cache_paths": ("~/.cache/huggingface/hub/models--other",)},
+            {"unrelated_settings": ("Codex theme",)},
+        ],
+        ids=lambda change: next(iter(change)),
+    )
+    def test_removal_refuses_a_plan_that_changed_after_the_preview(self, change):
+        port = self.port()
+        preview = port.preview_removal()
+
+        self.inventory = replace(self.inventory, **change)
+        with pytest.raises(ApplicationError) as raised:
+            port.remove(
+                {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}
+            )
+
+        assert raised.value.code == "plan_changed"
+        assert self.supervisor.calls + self.clients.calls + self.config.calls == []
+
     def _remove(self, port, *, fails=False):
         preview = port.preview_removal()
         request = {

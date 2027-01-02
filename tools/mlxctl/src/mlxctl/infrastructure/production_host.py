@@ -697,15 +697,27 @@ def optional_string(value: object) -> str | None:
 
 
 def tree_size(root: Path) -> int:
-    if not root.exists() or root.is_symlink():
+    """Add up the regular files under a path, skipping any that disappear."""
+
+    if root.is_symlink():
         return 0
-    if root.is_file():
-        return root.stat().st_size
+    if not root.is_dir():
+        return _file_size(root)
+    # Unlike Path.rglob on Python 3.11 and 3.12, os.walk skips a folder that
+    # disappears before it is read.
     return sum(
-        item.stat().st_size
-        for item in root.rglob("*")
-        if item.is_file() and not item.is_symlink()
+        _file_size(Path(folder, name))
+        for folder, _folders, names in os.walk(root)
+        for name in names
     )
+
+
+def _file_size(path: Path) -> int:
+    try:
+        status = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    return status.st_size if stat.S_ISREG(status.st_mode) else 0
 
 
 def plain(value: object) -> dict[str, object]:
