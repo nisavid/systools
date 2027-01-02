@@ -90,19 +90,30 @@ What removal deletes in the folders:
   an unfinished one: a folder that the current user owns, not a link, directly in
   `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
   Any other folder there stays.
+- Just before it deletes a file or a finished installation, removal renames it to
+  `.<name>.mlxctl-removing-<32 hexadecimal digits>` and checks that it is still the
+  one that was listed. If not, it gets its name back. An entry with such a name
+  from an interrupted removal always stays, and `stays` gives its earlier name.
+- If an item cannot be deleted, removal fails. The message has the full path of the
+  item, and of what is left of an installation. A rerun finishes the job.
 - Logs are deleted by name: `supervisor.log`, `<service>.log` for each service that
   is configured or has a recorded run, and their rotated files. In a shared log
   folder, that includes a file of the same name from another program.
 - The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
   and everything in the `kept` list stay, even inside one of the folders. If
-  mlxctl would otherwise delete an adopted path as its own, `config.toml` stays
-  too, because only it says that the path is adopted.
+  a later removal could delete an adopted path as its own, `config.toml` stays
+  too, because only it says that the path is adopted. That is so if the path is,
+  is in, or directly holds a folder named `runtimes`, or is in an installation with
+  a valid marker or in an unfinished one, also outside the current folders.
 - If `config.toml` is not a valid mlxctl configuration, removal fails with
   `invalid_config` and deletes nothing. The message names the file, the problem,
   and the environment variable that sets its folder.
 - Every command refuses a `state.sqlite3` whose tables do not have the columns of
-  mlxctl's own, with `foreign_database`, and leaves it unchanged. If tables were
-  added to mlxctl's own, mlxctl works, but removal leaves the database.
+  mlxctl's own, with `foreign_database`. It checks this before it makes a folder or
+  sets a mode. If tables were added to mlxctl's own, mlxctl works, but removal
+  leaves the database.
+- If another process has locked the database for more than 10 seconds, a command
+  fails with `database_busy`, which says nothing about whose database it is.
 
 The plan's `removes` list has an entry for each folder, with the path and size of
 each item. Its `stays` list has an entry for each folder and reason, with `count`,
