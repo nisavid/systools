@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import os
 import shutil
@@ -628,7 +630,9 @@ def test_an_interrupted_deletion_can_be_finished(
     (paths.runtime_dir / name / "marker").touch()
 
     def fail(_name: str, *, dir_fd: int) -> None:
-        os.unlink("marker", dir_fd=dir_fd)
+        # The marker may already be gone: folders are listed in no fixed order.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink("marker", dir_fd=dir_fd)
         raise OSError(16, "Resource busy")
 
     with monkeypatch.context() as patch:
@@ -895,6 +899,41 @@ def test_what_a_crash_left_under_a_temporary_name_stays_and_is_explained(
     assert f"named {target.name} before" in reason
 
 
+def test_a_file_that_keeps_changing_is_listed_but_not_deleted(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mlxd can write the database again and again while the plan is made."""
+
+    fill(paths)
+    files = owned(paths)
+    before = files.listing().lasting()
+    check = owned_files._database_problem
+    checks = itertools.count(1)
+
+    def check_while_mlxd_writes(path: Path) -> str | None:
+        problem = check(path)
+        os.utime(path, ns=(0, next(checks) * 10**9))
+        return problem
+
+    rules = tuple(
+        replace(rule, check=check_while_mlxd_writes) if rule.check is check else rule
+        for rule in owned_files._RULES
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(owned_files, "_RULES", rules)
+        files = owned(paths)
+        listing = files.listing()
+        assert listing.lasting() == before
+        assert listing.stays == ()
+        (database,) = [item for item in listing.items if item.path == paths.state_db]
+        assert not files.delete(database)
+    assert paths.state_db.exists()
+
+    remove(owned(paths))
+
+    assert not paths.state_db.exists()
+
+
 @pytest.mark.parametrize("name", [n for n in SWAPPED if "runtimes" not in n])
 @pytest.mark.parametrize("restored", ["nothing", "mtime"])
 def test_a_file_rewritten_in_place_after_the_check_stays(
@@ -1072,61 +1111,6 @@ def test_one_folder_in_two_letter_cases_is_listed_once(home: Path) -> None:
     assert listing.stays == ()
     assert len(listing.folders) == 1
     assert len(listing.items) == 2
-
-
-@pytest.mark.parametrize(
-    "inside", ["optiq-1", "optiq-1/bin", f".optiq-1.staging-{TOKEN}/bin", "."]
-)
-def test_the_configuration_stays_while_it_protects_an_adopted_folder(
-    paths: MlxctlPaths, inside: str
-) -> None:
-    fill(paths)
-    adopted = paths.runtime_dir / inside
-    before = sorted(adopted.rglob("*"))
-    files = owned(paths, adopted=[adopted])
-    (row,) = [
-        row for row in files.listing().stays if row.folder == str(paths.config_dir)
-    ]
-    assert row.names == ("config.toml",)
-    assert f"that {adopted} is adopted" in row.reason
-    assert str(paths.config_file) not in files.listing().lasting()
-
-    remove(files)
-    remove(owned(paths, adopted=[adopted]))
-
-    assert sorted(adopted.rglob("*")) == before
-    assert [path.name for path in paths.config_dir.iterdir()] == ["config.toml"]
-
-
-@pytest.mark.parametrize(
-    "place", ["other", "data/models/mine", "earlier/runtimes/mine", "a", "absent/b"]
-)
-def test_any_adopted_folder_keeps_the_configuration(
-    paths: MlxctlPaths, home: Path, place: str
-) -> None:
-    fill(paths)
-    # Folders that mlxctl used with other settings, and may use again.
-    others = [replace(paths, data_dir=home / name) for name in ("earlier", "a/b/c")]
-    for other in others:
-        install(other)
-        unfinished(other)
-        (other.runtime_dir / "mine").mkdir()
-    adopted = home / place
-    if not place.startswith("absent"):
-        adopted.mkdir(parents=True, exist_ok=True)
-    before = sorted(adopted.rglob("*"))
-
-    remove(files := owned(paths, adopted=[adopted, home / "second"]))
-
-    reason, shown = stays(files)[str(paths.config_dir)]
-    assert shown == ("config.toml",)
-    assert f"that {adopted} (and 1 more) is adopted" in reason
-    commands = ("mlxctl service remove", "mlxctl model uninstall", "mlxctl remove")
-    assert sorted(map(reason.index, commands)) == [*map(reason.index, commands)]
-    assert "mlxctl runtime remove" in reason
-    for other in others:
-        remove(owned(other, adopted=[adopted]))
-    assert sorted(adopted.rglob("*")) == before
 
 
 @pytest.mark.parametrize(

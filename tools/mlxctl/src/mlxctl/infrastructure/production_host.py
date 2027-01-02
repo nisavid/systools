@@ -48,7 +48,7 @@ from mlxctl.infrastructure.model_supply import (
     shared_cache_root,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort, client_settings
-from mlxctl.infrastructure.owned_files import OwnedFiles, config_error
+from mlxctl.infrastructure.owned_files import OwnedFiles, Protection, config_error
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
 from mlxctl.infrastructure.setup_port import without_empty
 from mlxctl.infrastructure.state_store import OperationalStateStore
@@ -629,6 +629,46 @@ def removable_config(
     return config_store.load().value
 
 
+def _refuse_adopted_overlap(paths: MlxctlPaths, config: MlxctlConfig) -> None:
+    """Refuse removal while an adopted path is in or around mlxctl's folders.
+
+    Only the configuration says that the path is adopted, and removal deletes that.
+    A path that is missing counts too, because it may only be out of reach for now.
+    """
+
+    adopted = (
+        *(
+            ("model uninstall", name, item.path)
+            for name, item in config.models.items()
+            if item.provenance == "adopted"
+        ),
+        *(
+            ("runtime remove", name, item.root)
+            for name, item in config.runtimes.items()
+            if item.provenance == "adopted"
+        ),
+    )
+    for command, name, path in adopted:
+        if not path:
+            continue
+        overlap = Protection((Path(path),))
+        for folder in paths.owned_dirs:
+            if overlap.match(folder) is None:
+                continue
+            unregister = f"mlxctl {command} {name}"
+            raise ApplicationError(
+                "adopted_path",
+                f"{path} is adopted, and it is, is in, or holds mlxctl's folder "
+                f"{folder}. mlxctl changed nothing. If it is in that folder and you "
+                "want to keep it, first move it out. Then unregister it: for each "
+                "service that uses it, run `mlxctl client remove` for the clients of "
+                "that service and then `mlxctl service remove`. Then run "
+                f"`{unregister}`. Then run `mlxctl remove` again. It may delete what is "
+                "still in that folder.",
+                next_actions=(unregister, "mlxctl remove"),
+            )
+
+
 def _owned_files(
     paths: MlxctlPaths,
     config: MlxctlConfig,
@@ -640,14 +680,7 @@ def _owned_files(
     removing: Collection[str] = (),
     stopped: bool = False,
 ) -> OwnedFiles:
-    adopted = (
-        *(item.path for item in config.models.values() if item.provenance == "adopted"),
-        *(
-            item.root
-            for item in config.runtimes.values()
-            if item.provenance == "adopted"
-        ),
-    )
+    _refuse_adopted_overlap(paths, config)
     protected = {
         shared_cache_root(),
         home / ".codex",
@@ -665,7 +698,6 @@ def _owned_files(
         paths,
         services={*config.services, *recorded_services},
         protected=protected,
-        adopted=[Path(path) for path in adopted if path],
         removing=removing,
         stopped=stopped,
     )

@@ -481,93 +481,48 @@ older mlxctl. Run `mlxctl service stop NAME`, then `mlxctl service start NAME`.
 
 ## Remove mlxctl
 
-`mlxctl remove` shows its plan, asks you to confirm it, then stops every service,
-unregisters the Supervisor, deletes the LaunchAgent file that mlxctl wrote, takes
-its settings out of your clients, and deletes mlxctl's configuration, state,
-Runtime Installations, and logs. Downloaded models stay in the shared Hugging
-Face cache.
+`mlxctl remove` shows its plan and asks you to confirm. It stops every service,
+unregisters the Supervisor, removes its client settings, and deletes its
+configuration, state, Runtime Installations, logs, and LaunchAgent file. That
+includes `config.toml`, even with adopted models or runtimes. Downloaded models
+stay in the shared Hugging Face cache. Adopted files elsewhere are never
+touched. Adopt them again after `mlxctl setup` to use them.
 
 ```sh
 mlxctl remove
 ```
 
-mlxctl deletes only files that it recognizes as its own, and a folder only if
-that leaves it empty. The plan lists them under `Deletes`. What mlxctl leaves in
-its folders is under `Stays`, with the reason:
+mlxctl deletes only its own recognized files and folders left empty
+(`Deletes`). Items left in its folders appear under `Stays` with reasons.
+Removal ends with a `Kept` list if one of these stays:
 
-- A file that mlxctl does not recognize keeps its folder. Often that is only a
-  `.DS_Store` from Finder. It does no harm, and you can delete the folder
-  yourself.
-- An install that was cut off leaves a folder such as
-  `runtimes/.optiq-0.3.3.staging-` with 32 more characters. mlxctl deletes it. If
-  the install was cut off at the very end, the folder already has its final name
-  but no ownership marker yet. It stays, as does any other folder in `runtimes/`
-  without a valid marker, because mlxctl cannot tell that it made it.
-- If a separate volume is mounted in an installation, the installation stays whole.
-  Unmount the volume and run `mlxctl remove` again. mlxctl does not notice a bind
-  mount of a folder on the same file system, so unmount that before you remove
-  mlxctl. An installation with a folder that mlxctl cannot read stays whole too.
-- An archived configuration whose content does not match its name stays, as does a
-  `gateway.token` whose mode is not `0600`.
-- If you adopted a model or runtime, `config.toml` stays, because only that file
-  says that you adopted it. Without it, a later removal could delete an adopted
-  folder as mlxctl's own. To let the file go, first move the adopted folders that
-  you want to keep out of mlxctl's folders. Then run `mlxctl service remove` for
-  each service that uses what you adopted, `mlxctl model uninstall` or `mlxctl
-  runtime remove` for what you adopted, and `mlxctl remove` again. Or delete the
-  file yourself.
-- Before mlxctl deletes a file or a finished installation, it renames it to check
-  it once more. An install that was cut off is not renamed. If removal is cut off
-  at that moment, or cannot give a file its name back, a name such as
-  `.config.toml.mlxctl-removing-` with 32 more characters is left. mlxctl never
-  deletes that. The plan says what it was named before, so you can rename it back or
-  delete it.
-- mlxctl set its folders to mode `0700`, so only you can open them, and did not
-  record the earlier mode. If a folder that stays should be open to others, change
-  its mode with `chmod`.
+- Client settings that no longer match what mlxctl set stay. `Kept` names each
+  setting, its file, and the earlier backup in
+  `~/.local/state/mlxctl/clients/`. A later `mlxctl setup` reuses that folder.
+  Otherwise, delete it when you no longer need the backup.
+- `~/Library/LaunchAgents/io.nisavid.mlxd.plist` stays unless mlxctl recorded
+  writing it and it is unchanged. When it stays, `Kept` gives the `rm` command.
+  macOS may register a kept file at login without starting `mlxd`.
 
-If `config.toml` is not a valid mlxctl configuration, for example because
-`MLXCTL_CONFIG_DIR` names another program's folder, removal stops and deletes
-nothing. The message names the file, what is wrong with it, and the setting that
-points there. mlxctl also refuses to open a `state.sqlite3` that it did not make. If
-another process has locked the database, mlxctl says that it is in use. Try again
-in a moment. If you may not write to the database or its folder, the message says
-so.
+If an adopted model or runtime path is one of mlxctl's four folders
+(configuration, state, data, logs), is in one, or holds one, removal stops with
+`adopted_path` before changing anything. This applies even if that path is
+missing, such as on an unmounted volume. The message names the path and folder.
+To keep an adopted folder that is in an mlxctl folder, first move it out. Then,
+in every case, unregister it. For each service using it, run
+`mlxctl client remove` for its clients, then `mlxctl service remove`. Next, run
+`mlxctl model uninstall NAME` or `mlxctl runtime remove NAME`. Then run
+`mlxctl remove` again. It may delete what is still in that folder.
 
-mlxctl deletes its state only when the process of every recorded Service Run is
-gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
-mlxctl stops it, provided that the process ID, start time, and owner all match
-the record. If it does not stop, or mlxctl cannot tell whether it is still the
-service, removal stops, names the service and process ID, and keeps mlxctl's
-state. Check the process with `ps -p PID`, stop it if it is the service, and run
-`mlxctl remove` again. If mlxctl cannot tell and the process is another program,
-restart the Mac before you run it again: a process that started after the restart
-cannot be the recorded one. If mlxctl has no start time for the service, the
-message says so. Then mlxctl can only tell once no program has that process ID, so
-quit the other program, or restart the Mac. Each run looks for these processes
-again.
+If a service process does not stop, or mlxctl cannot tell if it is still the
+service, removal stops, names the service and PID, and keeps mlxctl's state.
+Check `ps -p PID`, stop it if it is the service, and run `mlxctl remove` again.
+If it is another program, restart the Mac first.
 
-A Supervisor that you have not restarted since an older mlxctl version keeps
-using the old code. It cannot stop a running service that you deleted from
-`config.toml`, so `mlxctl remove` and `mlxctl supervisor stop` both fail. Put the
-service back in `config.toml` and run `mlxctl remove` again.
+See [the deployment contract](docs/deployment-contract.md#product-removal) for
+rare cases.
 
-Removal ends with a `Kept` list when something stays. A client setting that no
-longer has the value mlxctl set is yours now, so mlxctl leaves it. The list
-names the setting, its file, and the backup of the file from before mlxctl
-changed it. mlxctl keeps the backup and its ownership records in
-`~/.local/state/mlxctl/clients/`. If you run `mlxctl setup` again, it picks them
-up. Otherwise delete that folder when you no longer need the backup.
-
-mlxctl deletes its LaunchAgent file,
-`~/Library/LaunchAgents/io.nisavid.mlxd.plist`, only if it has a record of
-writing it and the file has not changed since. Otherwise the file stays, and the
-`Kept` list gives the `rm` command. That includes every file that an mlxctl
-version without these records installed. If a tool such as chezmoi manages the
-file, remove it there. The Supervisor stays unregistered for now, but macOS may
-register a file that stays again at your next login, without starting `mlxd`.
-
-Then uninstall the command with `uv tool uninstall mlxctl`.
+Then run `uv tool uninstall mlxctl`.
 
 ## Understand the resource model
 

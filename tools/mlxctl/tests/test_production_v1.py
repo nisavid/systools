@@ -1326,7 +1326,7 @@ def test_removal_refuses_a_configuration_of_another_program(
     paths = resolve_paths(home=tmp_path, environment={variable: str(tmp_path / "x")})
     paths.prepare()
     OperationalStateStore(paths.state_db)
-    content = 'theme = "dark"\napi_key = "private"\n'
+    content = 'theme = "dark"\napi_key = "sesame"\n'
     paths.config_file.write_text(content)
     config = ConfigStore(paths.config_file, validate_config)
     supply = cast(
@@ -1341,7 +1341,7 @@ def test_removal_refuses_a_configuration_of_another_program(
         assert raised.value.code == "invalid_config"
         assert str(paths.config_file) in raised.value.message
         assert f"{variable} sets the folder" in raised.value.message
-        assert "private" not in raised.value.message
+        assert "sesame" not in raised.value.message
         assert "(root contains unknown keys: api_key, theme)" in raised.value.message
 
     assert sorted(tmp_path.rglob("*")) == before
