@@ -895,6 +895,64 @@ def test_what_a_crash_left_under_a_temporary_name_stays_and_is_explained(
     assert f"named {target.name} before" in reason
 
 
+@pytest.mark.parametrize("name", [n for n in SWAPPED if "runtimes" not in n])
+@pytest.mark.parametrize("restored", ["nothing", "mtime"])
+def test_a_file_rewritten_in_place_after_the_check_stays(
+    paths: MlxctlPaths,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    restored: str,
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    size = target.stat().st_size
+
+    def rewrite() -> None:
+        status = target.stat()
+        with target.open("r+b") as stream:
+            stream.write(b"#" * size)
+        if restored == "mtime":
+            os.utime(target, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+    if restored == "mtime":
+        swap_after_judging(monkeypatch, target, rewrite)
+    else:
+        swap_before_renaming(monkeypatch, target, rewrite)
+
+    assert files.delete(item) is False
+    assert target.read_bytes() == b"#" * size
+
+
+@pytest.mark.parametrize("name", [n for n in SWAPPED if "runtimes" not in n])
+def test_a_file_is_not_put_back_without_hard_links(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    before = set(os.listdir(target.parent))
+
+    def unsupported(*_arguments: Any, **_options: Any) -> None:
+        raise OSError(95, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    swap_before_renaming(monkeypatch, target, prepare_swap(home, target))
+
+    with pytest.raises(ApplicationError) as raised:
+        files.delete(item)
+
+    (left,) = set(os.listdir(target.parent)) - before
+    assert not target.exists()
+    assert (target.parent / left).read_text() == "mine"
+    assert raised.value.code == "unsafe_path"
+    assert str(target) in raised.value.message
+    assert str(target.parent / left) in raised.value.message
+
+
 def test_a_file_that_cannot_be_deleted_keeps_its_name(
     paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1040,60 +1098,33 @@ def test_the_configuration_stays_while_it_protects_an_adopted_folder(
 
 
 @pytest.mark.parametrize(
-    "inside",
-    [
-        "runtimes/optiq-1",
-        "runtimes/optiq-1/bin",
-        f"runtimes/.optiq-1.staging-{TOKEN}/bin",
-        "runtimes/mine",
-        "runtimes",
-        ".",
-        "moved/optiq-2/bin",
-        f"moved/.optiq-2.staging-{TOKEN}/bin",
-    ],
+    "place", ["other", "data/models/mine", "earlier/runtimes/mine", "a", "absent/b"]
 )
-def test_an_adopted_folder_survives_removals_with_different_data_folders(
-    paths: MlxctlPaths, home: Path, inside: str
-) -> None:
-    fill(paths)
-    earlier = replace(paths, data_dir=home / "earlier")
-    install(earlier)
-    unfinished(earlier)
-    (earlier.runtime_dir / "mine").mkdir()
-    # Nothing but the marker, or the name, says what these are.
-    moved = earlier.data_dir / "moved"
-    (moved / f".optiq-2.staging-{TOKEN}/bin").mkdir(parents=True)
-    marked = install(earlier, "optiq-2")
-    marked.rename(moved / "optiq-2")
-    marker = moved / "optiq-2/.mlxctl-runtime-owner.json"
-    content = json.loads(marker.read_text())
-    marker.write_text(json.dumps({**content, "root": str(moved / "optiq-2")}))
-    adopted = (earlier.data_dir / inside).resolve()
-    before = sorted(adopted.rglob("*"))
-
-    remove(files := owned(paths, adopted=[adopted]))
-
-    reason, shown = stays(files)[str(paths.config_dir)]
-    assert shown == ("config.toml",)
-    assert f"that {adopted} is adopted" in reason
-    remove(owned(earlier, adopted=[adopted]))
-    assert sorted(adopted.rglob("*")) == before
-
-
-@pytest.mark.parametrize("place", ["data/models/mine", "other"])
-def test_the_configuration_goes_if_mlxctl_would_leave_the_adopted_folder_anyway(
+def test_any_adopted_folder_keeps_the_configuration(
     paths: MlxctlPaths, home: Path, place: str
 ) -> None:
     fill(paths)
+    # Folders that mlxctl used with other settings, and may use again.
+    others = [replace(paths, data_dir=home / name) for name in ("earlier", "a/b/c")]
+    for other in others:
+        install(other)
+        unfinished(other)
+        (other.runtime_dir / "mine").mkdir()
     adopted = home / place
-    adopted.mkdir(parents=True)
-    (adopted / "mine.txt").write_text("mine")
+    if not place.startswith("absent"):
+        adopted.mkdir(parents=True, exist_ok=True)
+    before = sorted(adopted.rglob("*"))
 
-    remove(owned(paths, adopted=[adopted]))
-    remove(owned(paths))
+    remove(files := owned(paths, adopted=[adopted, home / "second"]))
 
-    assert not paths.config_dir.exists()
-    assert (adopted / "mine.txt").exists()
+    reason, shown = stays(files)[str(paths.config_dir)]
+    assert shown == ("config.toml",)
+    assert f"that {adopted} (and 1 more) is adopted" in reason
+    for command in ("mlxctl model uninstall", "mlxctl runtime remove"):
+        assert command in reason
+    for other in others:
+        remove(owned(other, adopted=[adopted]))
+    assert sorted(adopted.rglob("*")) == before
 
 
 @pytest.mark.parametrize(
@@ -1155,3 +1186,14 @@ def test_a_database_in_use_is_not_called_another_programs(
     assert shown == ("state.sqlite3",)
     assert "in use" in reason
     assert "state.sqlite3" in names(owned(paths))
+
+
+def test_a_database_without_permission_is_not_called_another_programs(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    paths.state_db.chmod(0)
+
+    reason, _shown = stays(owned(paths))[str(paths.state_dir)]
+
+    assert "permissions" in reason

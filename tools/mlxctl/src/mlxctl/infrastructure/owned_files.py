@@ -91,6 +91,20 @@ Check = Callable[[Path], str | None]
 
 
 @dataclass(frozen=True, slots=True)
+class _Written:
+    """When a file was last written, and its size."""
+
+    size: int
+    modified: int
+    # Nobody can set this one back, but a rename changes it too.
+    changed: int
+
+    @classmethod
+    def of(cls, status: os.stat_result) -> _Written:
+        return cls(status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
 class OwnedItem:
     """One entry that removal deletes, and the lasting item that the plan names.
 
@@ -103,6 +117,8 @@ class OwnedItem:
     lasting: Path | None
     # The device and inode that were judged.
     identity: tuple[int, int] = field(default=(0, 0), compare=False)
+    # Where the content was judged too: what shows that it was written since.
+    written: _Written | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +202,12 @@ def _database_problem(path: Path) -> str | None:
         own = owns_database(path)
     except FileNotFoundError:
         return "Its database is missing."
-    except ApplicationError:
+    except ApplicationError as error:
+        if error.code != "database_busy":
+            return (
+                "mlxctl cannot open the database for writing. Check the permissions of "
+                "the database and its folder."
+            )
         return (
             "mlxctl cannot check it while the database is in use. Run `mlxctl remove` "
             "again in a moment."
@@ -391,17 +412,6 @@ class Protection:
         return next(filter(None, map(self._around.get, identities)), None)
 
 
-def _looks_managed(path: Path) -> bool:
-    """Say whether a path is, is in, or holds what can pass for an installation."""
-
-    return os.path.isdir(path / "runtimes") or any(
-        holder.name.casefold() == "runtimes"
-        or _UNFINISHED.fullmatch(holder.name) is not None
-        or _installation_problem(holder) is None
-        for holder in _holders(path)
-    )
-
-
 @contextmanager
 def _opened(
     folder: Path, *, follow: bool = False, within: int | None = None
@@ -426,6 +436,35 @@ def _entry(folder: int, name: str) -> tuple[int, int] | None:
     except FileNotFoundError:
         return None
     return status.st_dev, status.st_ino
+
+
+def _written(folder: int, name: str) -> _Written | None:
+    try:
+        return _Written.of(os.stat(name, dir_fd=folder, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+def _checked(
+    rule: _Rule, path: Path, status: os.stat_result
+) -> tuple[str | None, _Written | None]:
+    """Check an entry, and say which state of its content the answer is about.
+
+    Reading a database can make SQLite write to it, so a file that changed meanwhile
+    is checked again.
+    """
+
+    assert rule.check is not None
+    # Folders are not read as a whole, and SQLite's side files come and go.
+    if rule.kind is not stat.S_ISREG or rule.step is Step.DATABASE_SIDE_FILES:
+        return rule.check(path), None
+    for _attempt in range(3):
+        before = _Written.of(status)
+        problem = rule.check(path)
+        status = path.lstat()
+        if problem is not None or _Written.of(status) == before:
+            return problem, before
+    return "It changed while mlxctl checked it. Run `mlxctl remove` again.", None
 
 
 class OwnedFiles:
@@ -461,8 +500,7 @@ class OwnedFiles:
         self._protection = Protection(
             (*protected, *adopted, *((clients,) if self._has_records else ()))
         )
-        self._adopted = Protection(adopted)
-        self._adopted_paths = tuple(adopted)
+        self._adopted = tuple(adopted)
 
     def listing(self) -> Listing:
         folders = self._folders()
@@ -534,9 +572,11 @@ class OwnedFiles:
             # The path can lead elsewhere by now. What was judged must be here.
             if _entry(parent, name) != found.identity:
                 return False
+            if found.written not in {None, _written(parent, name)}:
+                return False
             if item.step is Step.RUNTIMES:
                 return _delete_installation(parent, item.path, found.identity)
-            return _delete_file(parent, item.path, found.identity)
+            return _delete_file(parent, item.path, found)
 
     def delete_folder(self, folder: Path) -> str | None:
         """Delete an empty folder, or say why it stays although it is empty."""
@@ -647,8 +687,12 @@ class OwnedFiles:
             )
         if rule := self._rule(folder, path, status.st_mode):
             problem = self._refusal(path)
+            written = None
             if problem is None and rule.check is not None:
-                problem = rule.check(path)
+                try:
+                    problem, written = _checked(rule, path, status)
+                except FileNotFoundError:
+                    return None
             if problem is None and rule.step is Step.CONFIG:
                 problem = self._config_use()
             if problem is not None:
@@ -664,6 +708,7 @@ class OwnedFiles:
                 rule.step,
                 path.with_name(rule.stands_for or path.name) if rule.lasting else None,
                 (status.st_dev, status.st_ino),
+                written,
             )
         return UNRECOGNIZED
 
@@ -678,32 +723,24 @@ class OwnedFiles:
         return None
 
     def _config_use(self) -> str | None:
-        """Say why the configuration must stay, if only it protects something.
+        """Say why the configuration must stay, if it names an adopted path.
 
-        Without it, a later removal would not know that a path is adopted, and would
-        delete what it now leaves. That removal can have other folders than this one,
-        so where an adopted path lies now does not matter, only what it looks like.
+        Without it, a later removal would not know that the path is adopted. That
+        removal can have other folders than this one, so where the path lies now does
+        not show that it is safe.
         """
 
-        for adopted in self._adopted_paths:
-            if _looks_managed(adopted):
-                return (
-                    f"Only this file says that {adopted} is adopted. Without it, a "
-                    "later removal could delete that folder as mlxctl's own."
-                )
-        for folder in self._folders().values():
-            for name in sorted(os.listdir(folder.path)):
-                path = folder.path / name
-                adopted = self._adopted.match(path)
-                if adopted is None:
-                    continue
-                rule = self._rule(folder, path, path.lstat().st_mode)
-                if rule and (rule.check is None or rule.check(path) is None):
-                    return (
-                        f"Only this file says that {adopted} is adopted. Without it, "
-                        f"a later removal would delete {path}."
-                    )
-        return None
+        if not self._adopted:
+            return None
+        first, *others = self._adopted
+        more = f" (and {len(others)} more)" if others else ""
+        return (
+            f"Only this file says that {first}{more} is adopted. Without it, a later "
+            "removal could delete an adopted folder. To let this file go, first move "
+            "the adopted folders that you want to keep out of mlxctl's folders. Then "
+            "run `mlxctl model uninstall` or `mlxctl runtime remove` for what you "
+            "adopted, and `mlxctl remove` again, or delete the file yourself."
+        )
 
 
 def _rows(
@@ -716,7 +753,12 @@ def _rows(
         note = None
 
 
-def _hold(parent: int, path: Path, identity: tuple[int, int]) -> str | None:
+def _hold(
+    parent: int,
+    path: Path,
+    identity: tuple[int, int],
+    written: _Written | None = None,
+) -> str | None:
     """Give an entry a name that nobody else knows, if it is what was judged.
 
     Another program can replace an entry between a check and the deletion. It cannot
@@ -730,49 +772,51 @@ def _hold(parent: int, path: Path, identity: tuple[int, int]) -> str | None:
     except FileNotFoundError:
         return None
     if _entry(parent, held) == identity:
-        return held
+        now = _written(parent, held)
+        if written is None or (
+            now is not None
+            and (now.size, now.modified) == (written.size, written.modified)
+        ):
+            return held
     _put_back(parent, path, held)
     return None
 
 
 def _put_back(parent: int, path: Path, held: str) -> None:
-    """Undo `_hold`, without replacing what has the name by now."""
+    """Undo `_hold`, without replacing what has the name by now.
+
+    A rename would replace a file. A link never does, so a file on a file system
+    without links keeps the new name, and the error says so.
+    """
 
     try:
         status = os.stat(held, dir_fd=parent, follow_symlinks=False)
         if not stat.S_ISDIR(status.st_mode):
-            # Unlike a rename, a link never replaces a file. Not every file system
-            # has links.
-            try:
-                os.link(
-                    held,
-                    path.name,
-                    src_dir_fd=parent,
-                    dst_dir_fd=parent,
-                    follow_symlinks=False,
-                )
-            except FileExistsError:
-                raise
-            except (OSError, NotImplementedError):
-                pass
-            else:
-                os.unlink(held, dir_fd=parent)
-                return
+            os.link(
+                held,
+                path.name,
+                src_dir_fd=parent,
+                dst_dir_fd=parent,
+                follow_symlinks=False,
+            )
+            os.unlink(held, dir_fd=parent)
+            return
         if _entry(parent, path.name) is not None:
             raise FileExistsError(errno.EEXIST, "something else has its name now")
         os.rename(held, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-    except OSError as error:
+    except (OSError, NotImplementedError) as error:
+        reason = getattr(error, "strerror", None) or error
         raise ApplicationError(
             "unsafe_path",
             f"mlxctl renamed {path} to check it, did not delete it, and could not "
-            f"rename it back: {error.strerror or error}. It is now "
+            f"rename it back: {reason}. It is now "
             f"{path.with_name(held)}. Rename it back if it is yours, or delete it.",
         ) from error
 
 
-def _delete_file(parent: int, path: Path, identity: tuple[int, int]) -> bool:
+def _delete_file(parent: int, path: Path, judged: OwnedItem) -> bool:
     try:
-        held = _hold(parent, path, identity)
+        held = _hold(parent, path, judged.identity, judged.written)
         if held is None:
             return False
         try:
