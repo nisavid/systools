@@ -1064,6 +1064,7 @@ def test_one_folder_in_two_letter_cases_is_listed_once(home: Path) -> None:
     (home / "one").mkdir()
     paths = MlxctlPaths(home / "one", home / "ONE", home / "One", home / "one")
     (home / "one/gateway.token").write_text("a" * 43 + "\n")
+    (home / "one/gateway.token").chmod(0o600)
     (home / "one/supervisor.log").write_text("x")
 
     listing = owned(paths).listing()
@@ -1197,3 +1198,57 @@ def test_a_database_without_permission_is_not_called_another_programs(
     reason, _shown = stays(owned(paths))[str(paths.state_dir)]
 
     assert "permissions" in reason
+
+
+def test_an_archived_configuration_with_other_content_stays(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    history = paths.config_dir / ".config.toml.history"
+    archived = sorted(history.iterdir())
+    assert len(archived) == 2
+    archived[0].write_text("mine")
+
+    remove(files := owned(paths))
+
+    assert [path.read_text() for path in history.iterdir()] == ["mine"]
+    reason, shown = stays(files)[str(history)]
+    assert shown == (archived[0].name,)
+    assert "SHA-256" in reason
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o400, 0o700])
+def test_a_token_with_another_mode_stays(paths: MlxctlPaths, mode: int) -> None:
+    fill(paths)
+    paths.gateway_credential.chmod(mode)
+
+    remove(files := owned(paths))
+
+    assert paths.gateway_credential.exists()
+    assert "mode 0600" in stays(files)[str(paths.state_dir)][0]
+
+
+@pytest.mark.parametrize("name", ["optiq-1", f".optiq-1.staging-{TOKEN}"])
+@pytest.mark.parametrize("inside", ["", "bin", "bin/deep/volume", "file"])
+def test_an_installation_with_a_mount_point_stays_whole(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch, name: str, inside: str
+) -> None:
+    fill(paths)
+    root = paths.runtime_dir / name
+    mount = root / inside
+    if inside == "file":
+        mount.touch()
+    else:
+        mount.mkdir(parents=True, exist_ok=True)
+    before = sorted(root.rglob("*"))
+    device = owned_files._device
+    monkeypatch.setattr(
+        owned_files, "_device", lambda path: device(path) + (Path(path) == mount)
+    )
+
+    remove(files := owned(paths))
+
+    assert sorted(root.rglob("*")) == before
+    reason, shown = stays(files)[str(paths.runtime_dir)]
+    assert shown == (name,)
+    assert f"{mount} is a mount point" in reason

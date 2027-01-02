@@ -9,6 +9,7 @@ stays, and a folder goes only once it is empty.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -212,13 +213,29 @@ def _database_problem(path: Path) -> str | None:
     return None if own else "The database has tables that mlxctl did not make."
 
 
+def _archive_problem(path: Path) -> str | None:
+    try:
+        content = path.read_bytes()
+    except PermissionError:
+        return "mlxctl cannot read it."
+    if hashlib.sha256(content).hexdigest() != path.stem:
+        return (
+            "mlxctl names an archived configuration after its SHA-256, and the content "
+            "of this file has another one."
+        )
+    return None
+
+
 def _token_problem(path: Path) -> str | None:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
+            mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
             content = stream.read(64)
     except OSError:
         return "mlxctl cannot read it."
+    if mode != 0o600:
+        return "mlxctl writes its token with mode 0600, and this file has another mode."
     if re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", content) is None:
         return "It does not have the format of a token that mlxctl writes."
     return None
@@ -229,7 +246,29 @@ def _installation_problem(path: Path) -> str | None:
         validate_managed_installation(path.name, path, _actual(path.parent))
     except (OSError, ValueError):
         return NO_MARKER
-    return None
+    return _mount_problem(path)
+
+
+def _device(path: str | Path) -> int:
+    return os.lstat(path).st_dev
+
+
+def _mount_problem(path: Path) -> str | None:
+    """Say why a folder stays that is, or holds, a part of another volume."""
+
+    device = _device(path.parent)
+    mount = path if _device(path) != device else None
+    for folder, folders, files in os.walk(path):
+        if mount is not None:
+            break
+        entries = (os.path.join(folder, name) for name in (*folders, *files))
+        mount = next((entry for entry in entries if _device(entry) != device), None)
+    if mount is None:
+        return None
+    return (
+        f"{mount} is a mount point, and mlxctl does not delete what is on another "
+        "volume. Unmount it and run `mlxctl remove` again."
+    )
 
 
 _TEMPORARY = r"[a-z0-9_]{8}\.tmp"  # from tempfile.mkstemp
@@ -268,7 +307,12 @@ _RULES = (
         lasting=True,
     ),
     _rule(Area.CONFIG, rf"\.config\.toml\.{_TEMPORARY}", Step.CONFIG_RECORDS),
-    _rule(Area.HISTORY, r"[0-9a-f]{64}\.toml", Step.CONFIG_RECORDS),
+    _rule(
+        Area.HISTORY,
+        r"[0-9a-f]{64}\.toml",
+        Step.CONFIG_RECORDS,
+        check=_archive_problem,
+    ),
     _rule(Area.HISTORY, rf"\.[0-9a-f]{{64}}\.toml\.{_TEMPORARY}", Step.CONFIG_RECORDS),
     _rule(
         Area.RUNTIMES,
@@ -284,6 +328,7 @@ _RULES = (
         Step.RUNTIMES,
         lasting=True,
         kind=stat.S_ISDIR,
+        check=_mount_problem,
     ),
     _rule(Area.LOG, r"supervisor\.log", Step.LOGS, lasting=True),
     _rule(Area.STATE, r"mlxd\.sock", Step.STATE, kind=stat.S_ISSOCK),
