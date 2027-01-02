@@ -1800,13 +1800,13 @@ def _validate_runtime_directory(
     candidate = path.expanduser()
     try:
         metadata = candidate.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):  # nor a symlink to one
+            raise SupplyPortError(f"managed runtime is not a directory: {path}")
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as error:
         raise SupplyPortError(
             f"managed runtime directory is missing: {path}"
         ) from error
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-        raise SupplyPortError(f"managed runtime is not a directory: {path}")
     if metadata.st_uid != os.getuid():
         raise SupplyPortError(f"managed runtime is not user-owned: {path}")
     if resolved.parent != installation_root or resolved.name != installation_id:

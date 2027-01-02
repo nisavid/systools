@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -38,7 +39,6 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeInstallation,
     RuntimeManager,
     RuntimeSupplyError,
-    SubprocessCommandRunner,
     SubprocessRuntimeProbe,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
@@ -452,7 +452,9 @@ port = 8766
         assert [call[0] for call in manager.calls] == ["install_tested"]
 
     @pytest.mark.parametrize("registered", [True, False])
-    @pytest.mark.parametrize("damage", ["none", "symlink", "no marker", "other marker"])
+    @pytest.mark.parametrize(
+        "damage", ["none", "symlink", "symlink loop", "no marker", "other marker"]
+    )
     def test_python_of_a_runtime_folder_runs_only_after_the_folder_is_checked(
         self, damage: str, registered: bool
     ) -> None:
@@ -468,9 +470,12 @@ port = 8766
             "tested",
             bundle_id=bundle.bundle_id,
         )
+        # A symlink loop does not count as an existing folder, so the normal
+        # install gets as far as its first command.
+        runner = Mock(run=Mock(side_effect=FileExistsError("normal install")))
         manager = RuntimeManager(
             catalogue,
-            runner=SubprocessCommandRunner(),
+            runner=runner,
             probe=SubprocessRuntimeProbe(),
         )
         port = RuntimeSupplyPort(manager, self.store, runtimes, catalogue=catalogue)
@@ -489,6 +494,9 @@ port = 8766
         if damage == "symlink":
             elsewhere = installation.root.rename(self.root / "elsewhere")
             installation.root.symlink_to(elsewhere)
+        elif damage == "symlink loop":
+            installation.root.rename(self.root / "elsewhere")
+            installation.root.symlink_to(installation.root)
         elif damage == "no marker":
             marker.unlink()
         elif damage == "other marker":
