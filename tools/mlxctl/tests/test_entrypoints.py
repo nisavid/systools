@@ -1,5 +1,102 @@
+import json
 import shutil
 import subprocess
+from pathlib import Path
+
+import pytest
+
+from mlxctl import entrypoints
+
+FOLDER_VARIABLES = (
+    "MLXCTL_CONFIG_DIR",
+    "MLXCTL_STATE_DIR",
+    "MLXCTL_DATA_DIR",
+    "MLXCTL_LOG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+)
+
+
+class Composed(Exception):
+    """The command got as far as opening mlxctl's folders."""
+
+
+@pytest.fixture
+def user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A user whose own folders have the names that a wrong value can lead to."""
+
+    for name in ("home/foo", "work/data", "work/~/foo"):
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "mine").write_text("x")
+    (tmp_path / "work").chmod(0o755)
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for variable in FOLDER_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+
+    def compose_local():
+        raise Composed
+
+    monkeypatch.setattr(entrypoints, "compose_local", compose_local)
+    return tmp_path
+
+
+def tree(root: Path) -> dict[Path, int]:
+    return {path: path.stat().st_mode for path in (root, *root.rglob("*"))}
+
+
+@pytest.mark.parametrize("value", ["~/foo", "data", ""])
+@pytest.mark.parametrize("variable", FOLDER_VARIABLES)
+def test_remove_refuses_a_relative_folder_before_it_touches_anything(
+    user: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variable: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(variable, value)
+    before = tree(user)
+
+    for options in ([], ["--yes"], ["--yes", "--json"]):
+        monkeypatch.setattr("sys.argv", ["mlxctl", "remove", *options])
+        with pytest.raises(SystemExit) as exited:
+            entrypoints.cli_main()
+
+        assert exited.value.code == 1
+        output = capsys.readouterr()
+        message = (
+            json.loads(output.out)["error"]["message"]
+            if "--json" in options
+            else output.err
+        )
+        assert f"{variable} is not set to a full path" in message
+        assert "changed nothing" in message
+    assert tree(user) == before
+
+
+def test_remove_goes_on_with_absolute_folders(
+    user: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.argv", ["mlxctl", "remove"])
+    with pytest.raises(Composed):
+        entrypoints.cli_main()
+
+    for variable in FOLDER_VARIABLES:
+        monkeypatch.setenv(variable, str(user / variable))
+    with pytest.raises(Composed):
+        entrypoints.cli_main()
+
+
+@pytest.mark.usefixtures("user")
+def test_other_commands_do_not_check_the_folders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MLXCTL_DATA_DIR", "data")
+    monkeypatch.setattr("sys.argv", ["mlxctl", "client", "remove", "codex"])
+
+    with pytest.raises(Composed):
+        entrypoints.cli_main()
 
 
 class TestEntrypoint:

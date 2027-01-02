@@ -43,7 +43,7 @@ from mlxctl.infrastructure.model_supply import (
     VerificationResult,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort
-from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeProbeResult,
     RuntimeSupplyError,
@@ -1573,3 +1573,58 @@ def test_removal_says_in_the_terminal_how_to_delete_the_launch_agent_file(
     summary = output[output.index("\nKept:\n") :]
     assert f"LaunchAgent file: {mac.plist}" in summary
     assert f"To delete it, run: rm {mac.plist}" in summary
+
+
+@pytest.mark.parametrize("value", ["~/foo", "data", ""])
+@pytest.mark.parametrize(
+    "variable",
+    ["MLXCTL_CONFIG_DIR", "MLXCTL_DATA_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"],
+)
+def test_removal_through_the_application_refuses_a_relative_folder(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    # A relative state or log folder already stops the application from opening.
+    mac.paths = resolve_paths(home=mac.home, environment={})
+    mac.setup()
+    reviewed = mac.preview("remove")
+    installed = mac.paths
+    work = mac.home / "work"
+    own = [mac.home / "foo/mine", work / "data/mine", work / "mine"]
+    for path in own:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    monkeypatch.setenv("HOME", str(mac.home))
+    monkeypatch.chdir(work)
+    codex = (mac.home / ".codex/config.toml").read_text()
+    mac.paths = resolve_paths(home=mac.home, environment={variable: value})
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(reviewed)):
+        with pytest.raises(ApplicationError, match=variable) as raised:
+            remove()
+        assert raised.value.code == "relative_path"
+
+    assert all(path.exists() for path in own)
+    assert mac.registered
+    assert mac.plist.exists()
+    assert mac._daemon is not None
+    assert mac._daemon.is_alive()
+    assert (mac.home / ".codex/config.toml").read_text() == codex
+    assert installed.config_file.exists()
+    assert installed.runtime_dir.exists()
+
+
+def test_removal_deletes_folders_set_to_absolute_paths(mac: Mac) -> None:
+    mac.paths = resolve_paths(
+        home=mac.home,
+        environment={
+            "MLXCTL_CONFIG_DIR": str(mac.home / "c"),
+            "XDG_STATE_HOME": str(mac.home / "s"),
+            "MLXCTL_DATA_DIR": str(mac.home / "d"),
+            "MLXCTL_LOG_DIR": str(mac.home / "l"),
+        },
+    )
+    mac.setup()
+
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+    assert not any((mac.home / name).exists() for name in ("c", "s/mlxctl", "d", "l"))

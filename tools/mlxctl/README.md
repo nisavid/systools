@@ -497,6 +497,10 @@ mode. Inference prompts and responses are never stored there.
 | Runtime Installations | `~/.local/share/mlxctl/runtimes/` | `MLXCTL_DATA_DIR` |
 | Private logs | `~/Library/Logs/mlxctl/` | `MLXCTL_LOG_DIR` |
 
+If you set one of these variables, or an `XDG_*_HOME` variable, use a full path
+that starts with `/`, because `mlxctl remove` refuses an empty value, a relative
+path, and a `~` that your shell did not expand.
+
 mlxctl creates owned directories with mode `0700`. Runtime and model content,
 state, logs, and client ownership evidence do not belong in Git.
 

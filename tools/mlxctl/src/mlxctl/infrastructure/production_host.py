@@ -156,7 +156,7 @@ class OwnedStateRemover:
         client_records: Path,
         confirm_stopped: Callable[[], None],
     ) -> None:
-        self._owned = frozenset(path.expanduser().absolute() for path in owned_paths)
+        self._owned = frozenset(owned_paths)
         self._client_records = client_records
         self._confirm_stopped = confirm_stopped
 
@@ -168,9 +168,14 @@ class OwnedStateRemover:
                 "confirmation_required", "product state removal requires confirmation"
             )
         requested = tuple(
-            Path(str(item)).expanduser().absolute()
+            Path(str(item))
             for item in cast(Iterable[object], parameters.get("paths", ()))
         )
+        for path in requested:
+            if not path.is_absolute():
+                raise ApplicationError(
+                    "unsafe_path", f"refusing to remove a path that is not full: {path}"
+                )
         if any(path not in self._owned for path in requested):
             raise ApplicationError(
                 "unsafe_path", "refusing to remove a path outside mlxctl ownership"
@@ -194,7 +199,7 @@ class OwnedStateRemover:
     def _without_client_records(self, path: Path) -> tuple[Path, ...]:
         """Spare the records of client settings that are still in place."""
 
-        # Any owned path can hold the records, a path can be relative, and a link
+        # Any owned path can hold the records, a path can contain `..`, and a link
         # can lead to them. Such a link stays, so that their path still works.
         records = self._client_records
         written = Path(os.path.abspath(path)), Path(os.path.abspath(records))
@@ -569,6 +574,7 @@ def removal_inventory(
     the run as stopped.
     """
 
+    paths.require_removable()
     config = (
         config_store.load().value
         if config_store.exists

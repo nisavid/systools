@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from pathlib import Path
 
 from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.dispatch import ApplicationError
+from mlxctl.infrastructure.paths_v1 import resolve_paths
 from mlxctl.infrastructure.production import compose_daemon, compose_local
 from mlxctl.interfaces.cli import build_cli
 from mlxctl.interfaces.tui import MlxctlApp
@@ -24,6 +26,18 @@ def cli_main() -> None:
             tui_launcher=lambda: 0,
         )()
         return
+    if sys.argv[1:2] == ["remove"]:
+        # Composition creates these folders and sets their permissions, and rejects
+        # some relative paths without naming the variable.
+        try:
+            resolve_paths(home=Path.home().resolve()).require_removable()
+        except ApplicationError as error:
+            build_cli(
+                _RefusingDispatcher(error),
+                build_operation_catalogue(),
+                tui_launcher=lambda: 0,
+            )()
+            return
     production = compose_local()
     application = production.application
 
@@ -75,6 +89,19 @@ class _HelpDispatcher:
     @staticmethod
     def execute(request):
         raise ApplicationError("help_only", f"cannot execute {request.name} in help")
+
+
+class _RefusingDispatcher:
+    """Report one error for every operation, as the CLI reports any other."""
+
+    def __init__(self, error: ApplicationError) -> None:
+        self._error = error
+
+    def preview(self, request):
+        raise self._error
+
+    def execute(self, request):
+        raise self._error
 
 
 if __name__ == "__main__":

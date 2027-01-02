@@ -776,12 +776,10 @@ class TestProductionComposition:
         ],
         ids=["outer first", "inner first", "deeper", "not normalized", "link"],
     )
-    @pytest.mark.parametrize("relative", [False, True])
     def test_state_removal_spares_client_records_under_any_owned_path(
-        self, tmp_path, monkeypatch, owned, state, relative
+        self, tmp_path, owned, state
     ) -> None:
-        monkeypatch.chdir(tmp_path)
-        base = Path() if relative else tmp_path
+        base = tmp_path
         for name in ("root", "elsewhere"):
             (tmp_path / name).mkdir()
         (tmp_path / "root/link").symlink_to(tmp_path / "elsewhere")
@@ -811,6 +809,31 @@ class TestProductionComposition:
         remover.execute("state.remove", parameters)
 
         assert not any((tmp_path / path).exists() for path in owned)
+
+    @pytest.mark.parametrize("value", ["~/foo", "data", ""])
+    def test_state_removal_refuses_a_path_that_is_not_absolute(
+        self, tmp_path, monkeypatch, value
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        kept = [tmp_path / name for name in ("home/foo", "work/data", "work/~/foo")]
+        for folder in kept:
+            folder.mkdir(parents=True)
+        monkeypatch.chdir(tmp_path / "work")
+        full = tmp_path / "full"
+        full.mkdir()
+        remover = OwnedStateRemover(
+            (full, Path(value)),
+            client_records=full / "clients",
+            confirm_stopped=lambda: pytest.fail("the path was not refused first"),
+        )
+
+        with pytest.raises(ApplicationError, match="not full") as raised:
+            remover.execute(
+                "state.remove", {"paths": [str(full), value], "confirmed": True}
+            )
+
+        assert raised.value.code == "unsafe_path"
+        assert all(folder.is_dir() for folder in (full, *kept))
 
     def test_recommended_setup_blocks_undersized_mac(self) -> None:
         with pytest.raises(ValueError, match="no recommended setup profile fits"):
