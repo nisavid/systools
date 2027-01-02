@@ -49,15 +49,6 @@ jobs:
         env:
           RUNTIME: ${{ matrix.runtime }}
         run: python3 tools/mlxctl/scripts/run_guided_setup.py "$RUNTIME" "$RESULTS"
-      # Temporary: find out why the probe of a fresh runtime failed once.
-      - name: Time the probe of a fresh runtime
-        if: always()
-        timeout-minutes: 15
-        env:
-          RUNTIME: ${{ matrix.runtime }}
-        run: |
-          "$HOME/.local/share/uv/tools/mlxctl/bin/python" \
-            tools/mlxctl/scripts/measure_runtime_probe.py "$RUNTIME" "$RESULTS"
       - name: Write the summary
         if: always()
         timeout-minutes: 2
