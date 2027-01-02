@@ -446,15 +446,22 @@ its folders is under `Stays`, with the reason:
 - A file that mlxctl does not recognize keeps its folder. Often that is only a
   `.DS_Store` from Finder. It does no harm, and you can delete the folder
   yourself.
-- A folder in `runtimes/` without a valid ownership marker stays, because mlxctl
-  cannot tell that it made it. An install that was cut off can leave one.
+- An install that was cut off leaves a folder such as
+  `runtimes/.optiq-0.3.3.staging-` with 32 more characters. mlxctl deletes it. If
+  the install was cut off at the very end, the folder already has its final name
+  but no ownership marker yet. It stays, as does any other folder in `runtimes/`
+  without a valid marker, because mlxctl cannot tell that it made it.
+- If you adopted a model or runtime inside mlxctl's folders and mlxctl would take
+  it for its own otherwise, `config.toml` stays too. Only that file says that you
+  adopted it. Delete the file yourself once you no longer need the folder.
 - mlxctl set its folders to mode `0700`, so only you can open them, and did not
   record the earlier mode. If a folder that stays should be open to others, change
   its mode with `chmod`.
 
 If `config.toml` is not a valid mlxctl configuration, for example because
 `MLXCTL_CONFIG_DIR` names another program's folder, removal stops and deletes
-nothing. The message names the file and the setting that points there.
+nothing. The message names the file, what is wrong with it, and the setting that
+points there. mlxctl also refuses to open a `state.sqlite3` that it did not make.
 
 mlxctl deletes its state only when the process of every recorded Service Run is
 gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
@@ -464,7 +471,10 @@ service, removal stops, names the service and process ID, and keeps mlxctl's
 state. Check the process with `ps -p PID`, stop it if it is the service, and run
 `mlxctl remove` again. If mlxctl cannot tell and the process is another program,
 restart the Mac before you run it again: a process that started after the restart
-cannot be the recorded one. Each run looks for these processes again.
+cannot be the recorded one. If mlxctl has no start time for the service, the
+message says so. Then mlxctl can only tell once no program has that process ID, so
+quit the other program, or restart the Mac. Each run looks for these processes
+again.
 
 A Supervisor that you have not restarted since an older mlxctl version keeps
 using the old code. It cannot stop a running service that you deleted from

@@ -84,7 +84,8 @@ What removal deletes in the folders:
 
 - It recognizes each file by the name that mlxctl gives it, and the configuration,
   database, and token also by their content. Everything else stays, as does a
-  link. A folder is deleted only if it is empty.
+  link. A `config.toml.lock` stays if it is not empty. A folder is deleted only if
+  it is empty.
 - A Runtime Installation is deleted whole if its ownership marker is valid. So is
   an unfinished one: a folder that the current user owns, not a link, directly in
   `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
@@ -93,10 +94,15 @@ What removal deletes in the folders:
   is configured or has a recorded run, and their rotated files. In a shared log
   folder, that includes a file of the same name from another program.
 - The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
-  and everything in the `kept` list stay, even inside one of the folders.
+  and everything in the `kept` list stay, even inside one of the folders. If
+  mlxctl would otherwise delete an adopted path as its own, `config.toml` stays
+  too, because only it says that the path is adopted.
 - If `config.toml` is not a valid mlxctl configuration, removal fails with
-  `invalid_config` and deletes nothing. The message names the file and the
-  environment variable that sets its folder.
+  `invalid_config` and deletes nothing. The message names the file, the problem,
+  and the environment variable that sets its folder.
+- Every command refuses a `state.sqlite3` whose tables do not have the columns of
+  mlxctl's own, with `foreign_database`, and leaves it unchanged. If tables were
+  added to mlxctl's own, mlxctl works, but removal leaves the database.
 
 The plan's `removes` list has an entry for each folder, with the path and size of
 each item. Its `stays` list has an entry for each folder and reason, with `count`,
@@ -111,7 +117,8 @@ result has a `kept` list, which is empty if nothing stays. Each entry has `what`
 `path`, and `reason`, with `backup_path` where there is a backup and `command`
 where a command deletes the item. It never holds the value of a setting.
 Human-readable output ends with the same list. The plan has a `kept` list too,
-with what is already known to stay.
+with what is already known to stay. It cannot say yet which settings of the clients
+that it removes have changed, so the result can list more.
 
 ## Owned paths
 
