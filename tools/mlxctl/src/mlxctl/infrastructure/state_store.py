@@ -17,6 +17,8 @@ from mlxctl.application.dispatch import ApplicationError
 
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_VERSION = 1
+# How long to wait for another process that has locked the database.
+_BUSY_SECONDS = 10
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS operations (
     operation_id TEXT PRIMARY KEY,
@@ -89,9 +91,8 @@ class OperationalStateStore:
 
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
+        check_existing_database(self._path)
         self._prepare_path()
-        self._validate_database_files()
-        _require_own_tables(self._path)
         with _SCHEMA_LOCK, self._connection() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, _SCHEMA_VERSION):
@@ -290,9 +291,9 @@ class OperationalStateStore:
 
     def _connect(self) -> sqlite3.Connection:
         self._validate_database_files()
-        connection = sqlite3.connect(self._path, timeout=10)
+        connection = sqlite3.connect(self._path, timeout=_BUSY_SECONDS)
         try:
-            connection.execute("PRAGMA busy_timeout = 10000")
+            connection.execute(f"PRAGMA busy_timeout = {_BUSY_SECONDS * 1000}")
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA journal_mode = WAL")
             return connection
@@ -302,45 +303,82 @@ class OperationalStateStore:
 
     @contextmanager
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = self._connect()
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
-            self._secure_files()
+        with _naming_a_busy_database(self._path):
+            connection = self._connect()
+            try:
+                with connection:
+                    yield connection
+            finally:
+                connection.close()
+                self._secure_files()
 
     def _secure_files(self) -> None:
         self._validate_database_files(chmod=True)
 
     def _validate_database_files(self, *, chmod: bool = False) -> None:
-        for path in (
-            self._path,
-            Path(f"{self._path}-wal"),
-            Path(f"{self._path}-shm"),
-            Path(f"{self._path}-journal"),
-        ):
-            try:
-                descriptor = os.open(
-                    path,
-                    os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        _validate_files(self._path, chmod=chmod)
+
+
+def _validate_files(database: Path, *, chmod: bool = False) -> None:
+    for path in (
+        database,
+        Path(f"{database}-wal"),
+        Path(f"{database}-shm"),
+        Path(f"{database}-journal"),
+    ):
+        try:
+            descriptor = os.open(
+                path,
+                os.O_RDONLY
+                | os.O_NONBLOCK  # a named pipe would wait for a writer
+                | os.O_CLOEXEC
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except FileNotFoundError:
+            continue
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise OSError(f"operational state target is not a regular file: {path}")
+            if metadata.st_uid != os.getuid():
+                raise PermissionError(
+                    f"operational state target is not user-owned: {path}"
                 )
-            except FileNotFoundError:
-                continue
-            try:
-                metadata = os.fstat(descriptor)
-                if not stat.S_ISREG(metadata.st_mode):
-                    raise OSError(
-                        f"operational state target is not a regular file: {path}"
-                    )
-                if metadata.st_uid != os.getuid():
-                    raise PermissionError(
-                        f"operational state target is not user-owned: {path}"
-                    )
-                if chmod:
-                    os.fchmod(descriptor, 0o600)
-            finally:
-                os.close(descriptor)
+            if chmod:
+                os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+
+
+def check_existing_database(path: Path) -> None:
+    """Refuse a database that mlxctl did not make.
+
+    Call this before anything changes the file or the mode of its folder. A database
+    that does not exist yet is fine.
+    """
+
+    _validate_files(path)
+    if path.exists():
+        _require_own_tables(path)
+
+
+@contextmanager
+def _naming_a_busy_database(path: Path) -> Generator[None, None, None]:
+    """Say that a database is in use, which says nothing about whose it is."""
+
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        # The low byte is the error, and the rest says more about it.
+        if getattr(error, "sqlite_errorcode", 0) & 0xFF not in {
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        }:
+            raise
+        raise ApplicationError(
+            "database_busy",
+            f"{path} is in use: another process has locked it. Try again in a moment.",
+        ) from error
 
 
 def owns_database(path: Path) -> bool:
@@ -380,9 +418,11 @@ def _own_tables() -> Mapping[str, object]:
 
 
 def _tables(path: Path) -> Mapping[str, object]:
-    with closing(
-        sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True, timeout=10)
-    ) as connection:
+    uri = f"{path.absolute().as_uri()}?mode=rw"
+    with (
+        _naming_a_busy_database(path),
+        closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS)) as connection,
+    ):
         return _describe(connection)
 
 

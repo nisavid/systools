@@ -20,7 +20,7 @@ from tomlkit.exceptions import KeyAlreadyPresent, TOMLKitError
 
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError
-from mlxctl.infrastructure import owned_files
+from mlxctl.infrastructure import owned_files, state_store
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
 from mlxctl.infrastructure.owned_files import (
@@ -1140,3 +1140,18 @@ def test_a_lock_file_with_content_stays(paths: MlxctlPaths) -> None:
         "mlxctl's lock file is empty, and this one is not.",
         ("config.toml.lock",),
     )
+
+
+def test_a_database_in_use_is_not_called_another_programs(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill(paths)
+    monkeypatch.setattr(state_store, "_BUSY_SECONDS", 0)
+    with closing(sqlite3.connect(paths.state_db, isolation_level=None)) as connection:
+        connection.execute("PRAGMA journal_mode = DELETE")
+        connection.execute("BEGIN EXCLUSIVE")
+        reason, shown = stays(owned(paths))[str(paths.state_dir)]
+
+    assert shown == ("state.sqlite3",)
+    assert "in use" in reason
+    assert "state.sqlite3" in names(owned(paths))

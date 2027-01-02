@@ -186,6 +186,11 @@ def _database_problem(path: Path) -> str | None:
         own = owns_database(path)
     except FileNotFoundError:
         return "Its database is missing."
+    except ApplicationError:
+        return (
+            "mlxctl cannot check it while the database is in use. Run `mlxctl remove` "
+            "again in a moment."
+        )
     except Exception:  # noqa: BLE001 - whatever it is, it is not known to be ours
         return "mlxctl cannot read it as its database."
     return None if own else "The database has tables that mlxctl did not make."

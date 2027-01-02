@@ -92,7 +92,10 @@ from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
     SetupOperationPort,
 )
-from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.state_store import (
+    OperationalStateStore,
+    check_existing_database,
+)
 from mlxctl.infrastructure.supervisor_v1 import Supervisor
 from mlxctl.infrastructure.supply_ports import (
     ExactRevisionModelSecurity,
@@ -427,6 +430,7 @@ def compose_local(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     executable = (executable or Path(sys.executable)).expanduser().absolute()
@@ -584,6 +588,7 @@ def compose_daemon(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     credential.load_or_create()

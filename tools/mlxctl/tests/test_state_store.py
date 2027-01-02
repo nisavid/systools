@@ -2,6 +2,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -9,6 +10,9 @@ from pathlib import Path
 import pytest
 
 from mlxctl.application.dispatch import ApplicationError
+from mlxctl.infrastructure import state_store
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.production import compose_daemon, compose_local
 from mlxctl.infrastructure.state_store import (
     OperationalStateStore,
     SensitiveContentError,
@@ -217,3 +221,61 @@ def test_a_database_with_an_added_table_works_but_is_not_only_ours(
     OperationalStateStore(path).put_snapshot({"kind": "a", "id": "b", "version": 1})
 
     assert not owns_database(path)
+
+
+@pytest.mark.parametrize("compose", [compose_local, compose_daemon, None])
+def test_a_refused_database_keeps_its_mode_and_the_folders_theirs(
+    tmp_path: Path, compose: Callable[..., object] | None
+) -> None:
+    paths = MlxctlPaths(
+        tmp_path / "config", tmp_path / "state", tmp_path / "data", tmp_path / "logs"
+    )
+    paths.state_dir.mkdir()
+    paths.config_dir.mkdir()
+    with closing(sqlite3.connect(paths.state_db)) as connection, connection:
+        connection.execute("CREATE TABLE bookmarks (x)")
+    for path, mode in (
+        (paths.state_db, 0o644),
+        (paths.state_dir, 0o755),
+        (paths.config_dir, 0o755),
+    ):
+        path.chmod(mode)
+
+    def found() -> dict[str, int]:
+        return {str(path): path.stat().st_mode for path in tmp_path.rglob("*")}
+
+    before = found()
+
+    with pytest.raises(ApplicationError) as raised:
+        if compose is None:
+            OperationalStateStore(paths.state_db)
+        else:
+            compose(paths=paths, home=tmp_path)
+
+    assert raised.value.code == "foreign_database"
+    assert found() == before
+
+
+def test_a_locked_database_is_reported_as_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(state_store, "_BUSY_SECONDS", 0)
+    path = tmp_path / "state.sqlite3"
+    store = OperationalStateStore(path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ApplicationError, match="Try again") as written:
+            store.put_snapshot({"kind": "a", "id": "b", "version": 1})
+        connection.execute("ROLLBACK")
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("PRAGMA journal_mode = DELETE")
+        connection.execute("BEGIN EXCLUSIVE")
+        for use in (OperationalStateStore, owns_database):
+            with pytest.raises(ApplicationError, match="Try again") as opened:
+                use(path)
+            assert opened.value.code == "database_busy"
+            assert str(path) in opened.value.message
+
+    assert written.value.code == "database_busy"
+    OperationalStateStore(path)
