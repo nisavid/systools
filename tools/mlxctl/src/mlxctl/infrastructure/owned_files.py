@@ -14,8 +14,7 @@ import re
 import shutil
 import stat
 import unicodedata
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -27,6 +26,16 @@ from tomlkit.exceptions import TOMLKitError
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import OwnedPath, RemovedFolder, StayingItems
+from mlxctl.infrastructure.checked_deletion import (
+    HELD,
+    Written,
+    delete_file,
+    entry_identity,
+    hold,
+    opened,
+    put_back,
+    written_state,
+)
 from mlxctl.infrastructure.client_integrations import (
     has_client_records,
     record_name,
@@ -91,20 +100,6 @@ Check = Callable[[Path], str | None]
 
 
 @dataclass(frozen=True, slots=True)
-class _Written:
-    """When a file was last written, and its size."""
-
-    size: int
-    modified: int
-    # Nobody can set this one back, but a rename changes it too.
-    changed: int
-
-    @classmethod
-    def of(cls, status: os.stat_result) -> _Written:
-        return cls(status.st_size, status.st_mtime_ns, status.st_ctime_ns)
-
-
-@dataclass(frozen=True, slots=True)
 class OwnedItem:
     """One entry that removal deletes, and the lasting item that the plan names.
 
@@ -118,7 +113,7 @@ class OwnedItem:
     # The device and inode that were judged.
     identity: tuple[int, int] = field(default=(0, 0), compare=False)
     # Where the content was judged too: what shows that it was written since.
-    written: _Written | None = field(default=None, compare=False)
+    written: Written | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,9 +241,6 @@ _CLIENT_FILE = (
 _INSTALLATION = SAFE_COMPONENT.pattern.removesuffix(r"\Z")
 _UNFINISHED = re.compile(rf"\.{_INSTALLATION}\.staging-[0-9a-f]{{32}}")
 _CLIENT_FILE_NAME = re.compile(_CLIENT_FILE)
-# What removal calls an entry while it checks it. No rule may match this name, so
-# that an entry that a crash leaves under it stays.
-_HELD = re.compile(r"\.(.+)\.mlxctl-removing-[0-9a-f]{32}", re.DOTALL)
 
 
 def _rule(area: Area, name: str, step: Step, **options) -> _Rule:
@@ -412,42 +404,9 @@ class Protection:
         return next(filter(None, map(self._around.get, identities)), None)
 
 
-@contextmanager
-def _opened(
-    folder: Path, *, follow: bool = False, within: int | None = None
-) -> Generator[int, None, None]:
-    """Hold on to a folder, so that a path that changes cannot lead elsewhere."""
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    descriptor = os.open(
-        folder, flags if follow else flags | os.O_NOFOLLOW, dir_fd=within
-    )
-    try:
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-def _entry(folder: int, name: str) -> tuple[int, int] | None:
-    """Identify an entry of an open folder, without following a link."""
-
-    try:
-        status = os.stat(name, dir_fd=folder, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    return status.st_dev, status.st_ino
-
-
-def _written(folder: int, name: str) -> _Written | None:
-    try:
-        return _Written.of(os.stat(name, dir_fd=folder, follow_symlinks=False))
-    except FileNotFoundError:
-        return None
-
-
 def _checked(
     rule: _Rule, path: Path, status: os.stat_result
-) -> tuple[str | None, _Written | None]:
+) -> tuple[str | None, Written | None]:
     """Check an entry, and say which state of its content the answer is about.
 
     Reading a database can make SQLite write to it, so a file that changed meanwhile
@@ -459,10 +418,10 @@ def _checked(
     if rule.kind is not stat.S_ISREG or rule.step is Step.DATABASE_SIDE_FILES:
         return rule.check(path), None
     for _attempt in range(3):
-        before = _Written.of(status)
+        before = Written.of(status)
         problem = rule.check(path)
         status = path.lstat()
-        if problem is not None or _Written.of(status) == before:
+        if problem is not None or Written.of(status) == before:
             return problem, before
     return "It changed while mlxctl checked it. Run `mlxctl remove` again.", None
 
@@ -543,7 +502,7 @@ class OwnedFiles:
         """Say whether mlxctl writes this name in a folder of this area."""
 
         return (
-            _HELD.fullmatch(name) is not None
+            HELD.fullmatch(name) is not None
             or any(
                 rule.area is area and rule.name.fullmatch(name) for rule in self._rules
             )
@@ -565,18 +524,18 @@ class OwnedFiles:
                 f"refusing to delete {item.path}: it is not in an mlxctl folder",
             )
         name = item.path.name
-        with _opened(item.path.parent) as parent:
+        with opened(item.path.parent) as parent:
             found = self._judge(folder, item.path)
             if not isinstance(found, OwnedItem) or found != item:
                 return False
             # The path can lead elsewhere by now. What was judged must be here.
-            if _entry(parent, name) != found.identity:
+            if entry_identity(parent, name) != found.identity:
                 return False
-            if found.written not in {None, _written(parent, name)}:
+            if found.written not in {None, written_state(parent, name)}:
                 return False
             if item.step is Step.RUNTIMES:
                 return _delete_installation(parent, item.path, found.identity)
-            return _delete_file(parent, item.path, found)
+            return delete_file(parent, item.path, found.identity, found.written)
 
     def delete_folder(self, folder: Path) -> str | None:
         """Delete an empty folder, or say why it stays although it is empty."""
@@ -588,8 +547,8 @@ class OwnedFiles:
             identity = status.st_dev, status.st_ino
             if identity not in self._folders():
                 return None
-            with _opened(folder.parent, follow=True) as parent:
-                if _entry(parent, folder.name) == identity:
+            with opened(folder.parent, follow=True) as parent:
+                if entry_identity(parent, folder.name) == identity:
                     os.rmdir(folder.name, dir_fd=parent)
         except FileNotFoundError:
             return None
@@ -666,7 +625,7 @@ class OwnedFiles:
             status = path.lstat()
         except FileNotFoundError:
             return None
-        if held := _HELD.fullmatch(path.name):
+        if held := HELD.fullmatch(path.name):
             return (
                 "A removal was cut off while it checked this, so mlxctl cannot tell "
                 f"whose it is. It was named {held[1]} before. Rename it back if it is "
@@ -753,85 +712,6 @@ def _rows(
         note = None
 
 
-def _hold(
-    parent: int,
-    path: Path,
-    identity: tuple[int, int],
-    written: _Written | None = None,
-) -> str | None:
-    """Give an entry a name that nobody else knows, if it is what was judged.
-
-    Another program can replace an entry between a check and the deletion. It cannot
-    do that under the new name, so the check there is final. Anything else gets its
-    own name back.
-    """
-
-    held = f".{path.name}.mlxctl-removing-{uuid4().hex}"
-    try:
-        os.rename(path.name, held, src_dir_fd=parent, dst_dir_fd=parent)
-    except FileNotFoundError:
-        return None
-    if _entry(parent, held) == identity:
-        now = _written(parent, held)
-        if written is None or (
-            now is not None
-            and (now.size, now.modified) == (written.size, written.modified)
-        ):
-            return held
-    _put_back(parent, path, held)
-    return None
-
-
-def _put_back(parent: int, path: Path, held: str) -> None:
-    """Undo `_hold`, without replacing what has the name by now.
-
-    A rename would replace a file. A link never does, so a file on a file system
-    without links keeps the new name, and the error says so.
-    """
-
-    try:
-        status = os.stat(held, dir_fd=parent, follow_symlinks=False)
-        if not stat.S_ISDIR(status.st_mode):
-            os.link(
-                held,
-                path.name,
-                src_dir_fd=parent,
-                dst_dir_fd=parent,
-                follow_symlinks=False,
-            )
-            os.unlink(held, dir_fd=parent)
-            return
-        if _entry(parent, path.name) is not None:
-            raise FileExistsError(errno.EEXIST, "something else has its name now")
-        os.rename(held, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-    except (OSError, NotImplementedError) as error:
-        reason = getattr(error, "strerror", None) or error
-        raise ApplicationError(
-            "unsafe_path",
-            f"mlxctl renamed {path} to check it, did not delete it, and could not "
-            f"rename it back: {reason}. It is now "
-            f"{path.with_name(held)}. Rename it back if it is yours, or delete it.",
-        ) from error
-
-
-def _delete_file(parent: int, path: Path, judged: OwnedItem) -> bool:
-    try:
-        held = _hold(parent, path, judged.identity, judged.written)
-        if held is None:
-            return False
-        try:
-            os.unlink(held, dir_fd=parent)
-        except OSError:
-            _put_back(parent, path, held)
-            raise
-    except OSError as error:
-        raise ApplicationError(
-            "delete_failed",
-            f"mlxctl could not delete {path}: {error.strerror or error}",
-        ) from error
-    return True
-
-
 def _delete_installation(parent: int, path: Path, identity: tuple[int, int]) -> bool:
     """Delete a whole installation so that a later run can finish the job.
 
@@ -844,7 +724,7 @@ def _delete_installation(parent: int, path: Path, identity: tuple[int, int]) -> 
     now = path
     try:
         if _UNFINISHED.fullmatch(path.name) is None:
-            held = _hold(parent, path, identity)
+            held = hold(parent, path, identity)
             if held is None:
                 return False
             now = path.with_name(f".{path.name}.staging-{uuid4().hex}")
@@ -852,9 +732,9 @@ def _delete_installation(parent: int, path: Path, identity: tuple[int, int]) -> 
                 os.rename(held, now.name, src_dir_fd=parent, dst_dir_fd=parent)
             except OSError:
                 now = path
-                _put_back(parent, path, held)
+                put_back(parent, path, held)
                 raise
-        with _opened(Path(now.name), within=parent) as folder:
+        with opened(Path(now.name), within=parent) as folder:
             status = os.fstat(folder)
             if (status.st_dev, status.st_ino) != identity:
                 return False

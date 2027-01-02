@@ -20,7 +20,7 @@ from tomlkit.exceptions import KeyAlreadyPresent, TOMLKitError
 
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError
-from mlxctl.infrastructure import owned_files, state_store
+from mlxctl.infrastructure import checked_deletion, owned_files, state_store
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
 from mlxctl.infrastructure.owned_files import (
@@ -833,7 +833,7 @@ def test_an_entry_that_cannot_be_put_back_is_named_and_stays(
     (item,) = [item for item in files.listing().items if item.path == target]
     before = set(os.listdir(target.parent))
     swap = prepare_swap(home, target)
-    entry = owned_files._entry
+    entry = checked_deletion.entry_identity
 
     def occupy(folder: int, entry_name: str) -> tuple[int, int] | None:
         if entry_name.endswith(target.name) or not entry_name.startswith("."):
@@ -847,7 +847,7 @@ def test_an_entry_that_cannot_be_put_back_is_named_and_stays(
 
     with monkeypatch.context() as patch:
         swap_before_renaming(patch, target, swap)
-        patch.setattr(owned_files, "_entry", occupy)
+        patch.setattr(checked_deletion, "entry_identity", occupy)
         with pytest.raises(ApplicationError) as raised:
             files.delete(item)
 
