@@ -1145,7 +1145,9 @@ class TestLocalOperationBackend:
     @staticmethod
     def _parameters(name):
         if name.startswith("runtime."):
-            if name in {"runtime.install", "runtime.adopt", "runtime.available"}:
+            if name == "runtime.adopt":
+                return {"runtime": "optiq", "path": "/tmp/external-runtime"}
+            if name in {"runtime.install", "runtime.available"}:
                 return {"runtime": "optiq"}
             return {"resource": "optiq-0.2.18"}
         if name == "model.search":
