@@ -1,0 +1,53 @@
+name: OptiQ adapters reproduction
+
+on:
+  push:
+    branches: [nisavid/optiq-adapter-repro]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    name: mlx-optiq 0.9.6 on macOS, model field ${{ matrix.model-field }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model-field: omitted
+            option: ""
+          - model-field: sent
+            option: --send-model
+    defaults:
+      run:
+        working-directory: repro/optiq-adapters
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.0"
+          enable-cache: false
+      - name: Install the pinned packages
+        timeout-minutes: 10
+        run: |
+          uv venv --python 3.13.16
+          uv pip sync --require-hashes --only-binary :all: requirements.txt
+      - name: Run the cases
+        timeout-minutes: 30
+        run: .venv/bin/python repro.py --out results ${{ matrix.option }}
+      - name: Keep the server logs and results
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: optiq-adapters-results-model-field-${{ matrix.model-field }}
+          path: |
+            repro/optiq-adapters/results/summary.md
+            repro/optiq-adapters/results/results.json
+            repro/optiq-adapters/results/logs/
+          if-no-files-found: warn
+          retention-days: 90
