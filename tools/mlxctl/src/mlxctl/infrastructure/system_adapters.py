@@ -7,9 +7,11 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Protocol
@@ -38,6 +40,8 @@ from mlxctl.infrastructure.supervisor_v1 import (
     ProcessIdentity,
 )
 
+# Each service log has this many rotated files: `<service>.log.1` and so on.
+RETAINED_LOG_FILES = 3
 _SAFE_LOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _CONTENT_ADDRESSED_BLOB_NAME = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 _ALLOWED_PROCESS_ENVIRONMENT = frozenset(
@@ -139,7 +143,7 @@ class MacOSProcessLauncher:
         log_dir: Path,
         base_environment: Mapping[str, str] | None = None,
         max_log_bytes: int = 10 * 1024 * 1024,
-        retained_log_files: int = 3,
+        retained_log_files: int = RETAINED_LOG_FILES,
         popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         process_factory: Callable[[int], psutil.Process] = psutil.Process,
     ) -> None:
@@ -251,14 +255,14 @@ class MacOSProcessProbe:
 
     def identity(self, process: ManagedProcess) -> ProcessIdentity:
         observed = self._process_factory(process.pid)
-        return ProcessIdentity(process.pid, _birth_token(observed.create_time()))
+        return ProcessIdentity(process.pid, birth_token(start_time(observed)))
 
     def identity_matches(self, identity: ProcessIdentity) -> bool:
         try:
             process = self._process_factory(identity.pid)
             if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                 return False
-            return _birth_token(process.create_time()) == identity.birth_token
+            return birth_token(start_time(process)) == identity.birth_token
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             return False
 
@@ -366,6 +370,17 @@ class ModelSecurityPort(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+@contextmanager
+def _checking(installation: str) -> Generator[None, None, None]:
+    """Say which installation a failed check is about."""
+
+    try:
+        yield
+    except CapabilityValidationError as error:
+        error.unusable = installation
+        raise
+
+
 class ExactRuntimeLaunchSupply:
     """Build a launch from exact configured runtime and cached model identities."""
 
@@ -408,11 +423,13 @@ class ExactRuntimeLaunchSupply:
         runtime = self._current(self._runtime_installations).get(
             service.runtime_installation
         )
-        if configured_runtime is None or runtime is None:
-            raise CapabilityValidationError(
-                f"runtime installation '{service.runtime_installation}' is unavailable"
-            )
-        self._validate_runtime(configured_runtime, runtime)
+        with _checking("runtime"):
+            if configured_runtime is None or runtime is None:
+                raise CapabilityValidationError(
+                    f"runtime installation '{service.runtime_installation}' is "
+                    "unavailable"
+                )
+            self._validate_runtime(configured_runtime, runtime)
 
         alias = config.aliases.get(str(service.model_alias))
         if alias is None:
@@ -421,25 +438,26 @@ class ExactRuntimeLaunchSupply:
             )
         configured_model = config.models.get(alias.installation_name)
         model = self._current(self._model_installations).get(alias.installation_name)
-        if configured_model is None or model is None:
-            raise CapabilityValidationError(
-                f"model installation '{alias.installation_name}' is unavailable"
-            )
-        snapshot = self._validate_model(configured_model, model)
-        try:
-            assessment = self._model_security.require(
-                configured_model.revision.repository,
-                configured_model.revision.revision,
-            )
-            assessment = self._model_security.record_cached_verification(
-                configured_model.revision.repository,
-                configured_model.revision.revision,
-                self._model_verifier(model),
-            )
-        except Exception as error:
-            raise CapabilityValidationError(
-                "model launch security gate rejected the exact Model Revision"
-            ) from error
+        with _checking("model"):
+            if configured_model is None or model is None:
+                raise CapabilityValidationError(
+                    f"model installation '{alias.installation_name}' is unavailable"
+                )
+            snapshot = self._validate_model(configured_model, model)
+            try:
+                assessment = self._model_security.require(
+                    configured_model.revision.repository,
+                    configured_model.revision.revision,
+                )
+                assessment = self._model_security.record_cached_verification(
+                    configured_model.revision.repository,
+                    configured_model.revision.revision,
+                    self._model_verifier(model),
+                )
+            except Exception as error:
+                raise CapabilityValidationError(
+                    "model launch security gate rejected the exact Model Revision"
+                ) from error
         options = self._resolve_model_artifacts(dict(service.options), snapshot)
         self._require_remote_code_grant(
             options,
@@ -623,8 +641,40 @@ def _validate_argv(argv: Sequence[str]) -> tuple[str, ...]:
     return exact
 
 
-def _birth_token(created_at: float) -> str:
-    return f"psutil-create-time:{float(created_at).hex()}"
+_BIRTH_TOKEN_PREFIX = "psutil-create-time:"
+
+
+def start_time(process: psutil.Process) -> float:
+    """Return the start time that the kernel recorded, without any correction.
+
+    On macOS, psutil's public start time moves when the system clock is corrected
+    after psutil was imported, so two processes can read different times for the
+    same process. psutil's own identity check reads the fixed time this way too.
+    """
+
+    if sys.platform == "darwin":
+        native = getattr(process, "_proc", None)
+        if native is not None:
+            try:
+                return float(native.create_time(monotonic=True))
+            except TypeError:
+                pass  # this psutil version never corrects the time
+    return process.create_time()
+
+
+def birth_token(created_at: float) -> str:
+    return f"{_BIRTH_TOKEN_PREFIX}{float(created_at).hex()}"
+
+
+def recorded_start_time(token: str) -> float | None:
+    """Read the start time back from a birth token."""
+
+    if not token.startswith(_BIRTH_TOKEN_PREFIX):
+        return None
+    try:
+        return float.fromhex(token.removeprefix(_BIRTH_TOKEN_PREFIX))
+    except (OverflowError, ValueError):
+        return None
 
 
 def _require_literal_loopback(host: str, purpose: str) -> None:

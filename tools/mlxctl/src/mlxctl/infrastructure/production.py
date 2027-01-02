@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -39,7 +41,7 @@ from mlxctl.infrastructure.host_integration import (
     LaunchdSupervisorActivator,
     private_socket_ready,
 )
-from mlxctl.infrastructure.launchd import LaunchdAdapter
+from mlxctl.infrastructure.launchd import InstallationRecord, LaunchdAdapter
 from mlxctl.infrastructure.model_intelligence import (
     HuggingFaceModelRepository,
     ModelIntelligence,
@@ -60,16 +62,24 @@ from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production_host import (
     AbsoluteUvRunner,
     GatewayVerificationPort,
+    LaunchAgentRecord,
     OwnedStateRemover,
     ProductionLaunchdAdapter,
     SystemSetupPreflight,
     client_port,
     configured_model_installations,
     default_sampling,
+    files_to_remove,
+    kept_items,
     plain,
+    planned_client_table,
     removal_inventory,
     resolve_uv,
     sampling_profile,
+)
+from mlxctl.infrastructure.recorded_runs import (
+    RecordedRuns,
+    await_supervisor_exit,
 )
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeCatalogue,
@@ -78,17 +88,23 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeManager,
     SubprocessRuntimeProbe,
 )
+from mlxctl.infrastructure.setup_desired_state import SetupDesiredState
 from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
     SetupOperationPort,
 )
-from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.state_store import (
+    OperationalStateStore,
+    check_existing_database,
+)
 from mlxctl.infrastructure.supervisor_v1 import Supervisor
 from mlxctl.infrastructure.supply_ports import (
     ExactRevisionModelSecurity,
     ModelSupplyPort,
     RuntimeSupplyPort,
+    SupplyPortError,
     inspect_adopted_snapshot,
+    refuse_owned_runtime,
     verify_adopted_snapshot,
 )
 from mlxctl.infrastructure.system_adapters import (
@@ -109,6 +125,16 @@ class OperationOwner(Protocol):
     def execute(
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]: ...
+
+
+@contextmanager
+def _reporting_refused_adoption() -> Generator[None, None, None]:
+    """Let the command line report a refusal in the preview like any other error."""
+
+    try:
+        yield
+    except SupplyPortError as error:
+        raise ApplicationError("adoption_refused", str(error)) from error
 
 
 class _LocalModelSupply:
@@ -137,14 +163,15 @@ class _LocalModelSupply:
         return self._supply.resolve(repo_id, revision, offline=offline)
 
     def inspect_adoption(self, path: str):
-        return inspect_adopted_snapshot(
-            path,
-            forbidden_roots=self._adoption_forbidden_roots,
-            cached_roots=tuple(
-                revision.snapshot_path
-                for revision in self._supply.inventory().revisions
-            ),
-        )
+        with _reporting_refused_adoption():
+            return inspect_adopted_snapshot(
+                path,
+                forbidden_roots=self._adoption_forbidden_roots,
+                cached_roots=tuple(
+                    revision.snapshot_path
+                    for revision in self._supply.inventory().revisions
+                ),
+            )
 
     def verify(self, installation: ModelInstallation):
         if installation.provenance.source == "external-adopted":
@@ -203,6 +230,25 @@ class _ActivatingOperationOwner:
         return self._remote.execute(operation, parameters)
 
 
+class _LocalRuntimeSupply:
+    """Refuse an adoption in the preview, before the daemon refuses it too."""
+
+    def __init__(
+        self, remote: OperationOwner, *, adoption_forbidden_roots: tuple[Path, ...]
+    ) -> None:
+        self._remote = remote
+        self._adoption_forbidden_roots = adoption_forbidden_roots
+
+    def check_adoption(self, path: str) -> None:
+        with _reporting_refused_adoption():
+            refuse_owned_runtime(path, self._adoption_forbidden_roots)
+
+    def execute(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._remote.execute(operation, parameters)
+
+
 class _LocalSupervisorOwner:
     """Forward lifecycle work without starting a Supervisor just to stop it."""
 
@@ -213,6 +259,7 @@ class _LocalSupervisorOwner:
         control_socket: Path,
         state_store: OperationalStateStore,
         config_store: ConfigStore[MlxctlConfig],
+        runs: RecordedRuns,
         *,
         clock: Callable[[], int] | None = None,
     ) -> None:
@@ -221,6 +268,7 @@ class _LocalSupervisorOwner:
         self._control_socket = control_socket
         self._state_store = state_store
         self._config_store = config_store
+        self._runs = runs
         self._clock = clock or SystemClock().time_ns
 
     def execute(
@@ -232,7 +280,7 @@ class _LocalSupervisorOwner:
             ):
                 return self._remote.execute(operation, parameters)
             self._reconcile_stopped()
-            return {"state": "stopped", "already_stopped": True}
+            return self._runs.stop()
         return self._remote.execute(operation, parameters)
 
     def _reconcile_stopped(self) -> None:
@@ -260,22 +308,6 @@ class _LocalSupervisorOwner:
                 "port": config.gateway.port,
             }
         )
-        latest_runs: dict[str, Mapping[str, object]] = {}
-        for run in self._state_store.snapshots("service_run"):
-            service = str(run.get("service", run.get("service_name", "")))
-            if service:
-                latest_runs[service] = run
-        for service, run in latest_runs.items():
-            self._state_store.put_snapshot(
-                {
-                    "kind": "service_run",
-                    "id": str(run["id"]),
-                    "version": self._clock(),
-                    "service": service,
-                    "run_id": str(run.get("run_id", "unknown")),
-                    "state": "stopped",
-                }
-            )
         for operation in self._state_store.operations():
             if operation.get("status") not in {"queued", "running", "resuming"}:
                 continue
@@ -300,11 +332,9 @@ class _DispatcherOwner:
     def __init__(
         self,
         application: ApplicationComposition,
-        config_store: ConfigStore[MlxctlConfig],
         state_remover: OperationOwner,
     ) -> None:
         self._application = application
-        self._config_store = config_store
         self._state_remover = state_remover
 
     def execute(
@@ -312,8 +342,6 @@ class _DispatcherOwner:
     ) -> Mapping[str, object]:
         if operation == "state.remove":
             return self._state_remover.execute(operation, parameters)
-        if not self._config_store.exists:
-            self._config_store.import_text("schema_version = 1\n")
         result = self._application.dispatcher.execute(
             OperationRequest(operation, parameters)
         )
@@ -366,10 +394,14 @@ class _SetupSupervisorOwner:
         remote: OperationOwner,
         launchd: LaunchdAdapter,
         activator: LaunchdSupervisorActivator,
+        control_socket: Path,
+        runs: RecordedRuns,
     ) -> None:
         self._remote = remote
         self._launchd = launchd
         self._activator = activator
+        self._control_socket = control_socket
+        self._runs = runs
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
@@ -379,9 +411,10 @@ class _SetupSupervisorOwner:
             if status.registered:
                 status = self._launchd.bootout()
             return plain(status)
+        if operation == "launch_agent.remove":
+            return {"deleted": self._launchd.delete_owned_plist()}
         if operation in {"service.drain", "service.stop"}:
-            if not self._launchd.status().running:
-                return {"state": "stopped", "already_stopped": True}
+            return self._wind_down(operation, parameters)
         elif operation == "supervisor.start":
             # Setup can be the first command run after replacing the installed
             # mlxctl package.  A running launchd process still has the old
@@ -393,6 +426,25 @@ class _SetupSupervisorOwner:
         elif operation == "service.start":
             self._activator.activate()
         return self._remote.execute(operation, parameters)
+
+    def _wind_down(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        answer: Mapping[str, object] | None = None
+        if self._launchd.status().running or private_socket_ready(self._control_socket):
+            try:
+                answer = self._remote.execute(operation, parameters)
+            except ApplicationError as error:
+                # mlxd restarted after the service was deleted from the
+                # configuration, so it did not take the service's run over.
+                if error.code != "resource_not_found":
+                    raise
+        if operation == "service.drain":
+            # Without an answer, no Gateway sends the service requests.
+            return {"state": "drained"} if answer is None else answer
+        # mlxd calls a run stopped even if its process survived, so look again.
+        stopped = self._runs.stop(str(parameters["resource"]))
+        return stopped if answer is None else answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,13 +463,16 @@ def compose_local(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     executable = (executable or Path(sys.executable)).expanduser().absolute()
+    state_store = OperationalStateStore(paths.state_db)
     launchd = make_launchd(
         executable=executable,
         home=resolved_home,
         supervisor_log=paths.log_dir / "supervisor.log",
+        installation_record=LaunchAgentRecord(state_store),
     )
     activator = LaunchdSupervisorActivator(
         launchd, paths.control_socket, timeout_seconds=30.0
@@ -428,7 +483,6 @@ def compose_local(
     activating_remote = _ActivatingOperationOwner(activator, remote)
     hub_supply = ModelSupply(HuggingFaceHubClient())
     config_store = ConfigStore(paths.config_file, validate_config)
-    state_store = OperationalStateStore(paths.state_db)
     intelligence = ModelIntelligence(
         HuggingFaceModelRepository(), PsutilMachineInventory()
     )
@@ -437,16 +491,14 @@ def compose_local(
         hub_supply,
         remote,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     client = client_port(resolved_home, paths, config_store, credential=credential)
     config_owner = _DeferredOperationOwner()
-    setup_supervisor = _SetupSupervisorOwner(remote, launchd, activator)
+    runs = RecordedRuns(state_store)
+    setup_supervisor = _SetupSupervisorOwner(
+        remote, launchd, activator, paths.control_socket, runs
+    )
     setup = SetupOperationPort(
         _setup_planner(),
         preflight=SystemSetupPreflight(paths),
@@ -458,16 +510,31 @@ def compose_local(
         verifier=GatewayVerificationPort(credential),
         evidence=OperationalSetupEvidenceStore(state_store),
         removal_inventory=lambda: removal_inventory(
-            paths, launchd, config_store, hub_supply, resolved_home
+            paths,
+            launchd,
+            config_store,
+            hub_supply,
+            resolved_home,
+            surviving=runs.running_services(),
+        ),
+        kept_after_removal=partial(kept_items, paths, launchd),
+        desired_state=SetupDesiredState(
+            config_store,
+            state_store,
+            RuntimeCatalogue.load_builtin(),
+            paths.runtime_dir.resolve(),
+            partial(planned_client_table, credential_path=paths.gateway_credential),
         ),
     )
     application = compose_application(
         paths=paths,
         activator=activator,
-        runtime_supply=remote,
+        runtime_supply=_LocalRuntimeSupply(
+            remote, adoption_forbidden_roots=paths.owned_dirs
+        ),
         model_supply=model,
         supervisor=_LocalSupervisorOwner(
-            remote, launchd, paths.control_socket, state_store, config_store
+            remote, launchd, paths.control_socket, state_store, config_store, runs
         ),
         setup=setup,
         clients=client,
@@ -475,12 +542,24 @@ def compose_local(
         state_store=state_store,
         model_intelligence=intelligence,
     )
+
+    def confirm_stopped() -> None:
+        await_supervisor_exit(paths.control_socket)
+        runs.require_gone()
+
     config_owner.bind(
         _DispatcherOwner(
             application,
-            config_store,
             OwnedStateRemover(
-                (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)
+                partial(
+                    files_to_remove,
+                    paths,
+                    launchd,
+                    config_store,
+                    hub_supply,
+                    resolved_home,
+                ),
+                confirm_stopped=confirm_stopped,
             ),
         )
     )
@@ -539,6 +618,7 @@ def compose_daemon(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     credential.load_or_create()
@@ -555,6 +635,7 @@ def compose_daemon(
         config_store,
         paths.runtime_dir,
         catalogue=catalogue,
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     hub_supply = ModelSupply(HuggingFaceHubClient())
     security = ExactRevisionModelSecurity(
@@ -565,12 +646,7 @@ def compose_daemon(
         hub_supply,
         config_store,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
 
     def load_config() -> MlxctlConfig:
@@ -670,7 +746,11 @@ def compose_daemon(
 
 
 def make_launchd(
-    *, executable: Path, home: Path, supervisor_log: Path | None = None
+    *,
+    executable: Path,
+    home: Path,
+    supervisor_log: Path | None = None,
+    installation_record: InstallationRecord | None = None,
 ) -> LaunchdAdapter:
     """Describe mlxd as a registered-but-inactive per-user LaunchAgent."""
 
@@ -679,6 +759,7 @@ def make_launchd(
         program_arguments=(str(executable), "-m", "mlxctl.entrypoints", "daemon"),
         plist_path=home / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist",
         supervisor_log=supervisor_log or home / "Library/Logs/mlxctl/supervisor.log",
+        installation_record=installation_record,
     )
 
 

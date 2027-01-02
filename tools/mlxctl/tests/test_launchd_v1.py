@@ -45,6 +45,184 @@ class FakeRunner:
         return CommandResult(0, "", "")
 
 
+class FakeRecord:
+    def __init__(self) -> None:
+        self.digests: dict[Path, str | None] = {}
+
+    def digest(self, path: Path) -> str | None:
+        return self.digests.get(path)
+
+    def record(self, path: Path, digest: str | None) -> None:
+        self.digests[path] = digest
+
+
+class TestInstalledPlist:
+    """Who wrote the installed plist decides whether mlxctl may delete it."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, tmp_path: Path) -> None:
+        self.plist = tmp_path / "LaunchAgents/com.nisavid.mlxd.plist"
+        self.plist.parent.mkdir(mode=0o700)
+        self.record = FakeRecord()
+        self.adapter = self.adapter_for("/usr/local/bin/mlxd")
+
+    def adapter_for(self, executable: str) -> LaunchdAdapter:
+        return LaunchdAdapter(
+            label="com.nisavid.mlxd",
+            program_arguments=(executable, "serve"),
+            plist_path=self.plist,
+            runner=FakeRunner(),
+            installation_record=self.record,
+        )
+
+    def kept_reason(self, adapter: LaunchdAdapter | None = None) -> str:
+        adapter = adapter or self.adapter
+        assert adapter.owned_plist() is None
+        assert adapter.delete_owned_plist() is False
+        kept = adapter.kept_plist()
+        assert kept is not None
+        assert kept.path == str(self.plist)
+        assert kept.command == f"rm {self.plist}"
+        assert os.path.lexists(self.plist)
+        return kept.reason
+
+    def test_written_plist_is_deleted(self) -> None:
+        self.adapter.install()
+
+        assert self.adapter.owned_plist() == self.plist
+        assert self.adapter.kept_plist() is None
+        assert self.adapter.delete_owned_plist() is True
+        assert not self.plist.exists()
+        assert self.adapter.delete_owned_plist() is False
+        assert self.adapter.kept_plist() is None
+
+    @pytest.mark.parametrize("change", ["replace", "rewrite"])
+    def test_plist_that_changes_right_before_the_deletion_is_put_back(
+        self, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        self.adapter.install()
+        rename = os.rename
+
+        def change_then_rename(source, goal, **options) -> None:
+            if source == self.plist.name:
+                if change == "replace":
+                    self.plist.unlink()
+                self.plist.write_text("mine")
+            rename(source, goal, **options)
+
+        monkeypatch.setattr(os, "rename", change_then_rename)
+
+        assert self.adapter.delete_owned_plist() is False
+        assert self.plist.read_text() == "mine"
+        assert os.listdir(self.plist.parent) == [self.plist.name]
+
+    def test_plist_left_under_a_temporary_name_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.adapter.install()
+        rename = os.rename
+
+        def crash(*arguments, **options) -> None:
+            rename(*arguments, **options)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "rename", crash)
+            with pytest.raises(KeyboardInterrupt):
+                self.adapter.delete_owned_plist()
+        (left,) = self.plist.parent.iterdir()
+
+        kept = self.adapter.kept_plist()
+
+        assert kept is not None
+        assert kept.path == str(left)
+        assert self.plist.name in kept.reason
+        assert not left.name.endswith(".plist")  # so launchd does not load it
+
+    def test_plist_that_mlxctl_wrote_is_updated_and_deleted(self) -> None:
+        self.adapter.install()
+        newer = self.adapter_for("/opt/mlxctl/bin/mlxd")
+
+        newer.install()
+
+        assert self.plist.read_bytes() == newer.preview()
+        assert newer.delete_owned_plist() is True
+
+    def test_identical_plist_from_another_tool_is_left_alone(self) -> None:
+        self.plist.write_bytes(self.adapter.preview())
+        self.plist.chmod(0o644)
+        before = self.plist.stat()
+
+        self.adapter.install()
+
+        after = self.plist.stat()
+        assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+        assert self.record.digests == {}
+        assert "no record" in self.kept_reason()
+
+    def test_identical_plist_from_another_tool_ends_an_older_record(self) -> None:
+        self.adapter.install()
+        written_first = self.plist.read_bytes()
+        newer = self.adapter_for("/opt/mlxctl/bin/mlxd")
+        self.plist.write_bytes(newer.preview())
+
+        newer.install()
+
+        assert "no record" in self.kept_reason(newer)
+        self.plist.write_bytes(written_first)  # the tool goes back to the older one
+        assert "no record" in self.kept_reason(newer)
+
+    def test_different_plist_from_another_tool_is_replaced_but_kept(self) -> None:
+        self.plist.write_text("another definition")
+
+        self.adapter.install()
+
+        assert self.plist.read_bytes() == self.adapter.preview()
+        assert "no record" in self.kept_reason()
+
+    def test_plist_that_replaced_an_edited_one_is_kept(self) -> None:
+        """Even if its content equals what mlxctl recorded before the edit."""
+
+        self.adapter.install()
+        self.plist.write_text("another definition")
+
+        self.adapter.install()
+
+        assert self.plist.read_bytes() == self.adapter.preview()
+        assert "no record" in self.kept_reason()
+
+    def test_edited_plist_is_kept(self) -> None:
+        self.adapter.install()
+        self.plist.write_text("another definition")
+
+        assert "changed after" in self.kept_reason()
+
+    def test_link_to_an_identical_file_is_kept(self) -> None:
+        self.adapter.install()
+        target = self.plist.with_suffix(".source")
+        self.plist.rename(target)
+        self.plist.symlink_to(target)
+
+        assert "link" in self.kept_reason()
+        assert target.exists()
+
+    def test_plist_without_a_record_is_kept(self) -> None:
+        self.adapter.install()
+        self.record.digests.clear()
+
+        assert "no record" in self.kept_reason()
+
+    def test_command_to_delete_the_plist_is_quoted(self, tmp_path: Path) -> None:
+        self.plist = tmp_path / "Launch Agents/com.nisavid.mlxd.plist"
+        self.plist.parent.mkdir()
+        self.plist.touch()
+
+        kept = self.adapter_for("/usr/local/bin/mlxd").kept_plist()
+
+        assert kept is not None
+        assert kept.command == f"rm '{self.plist}'"
+
+
 class TestLaunchdAdapter:
     @pytest.fixture(autouse=True)
     def _setup(self, cleanup: ExitStack) -> None:

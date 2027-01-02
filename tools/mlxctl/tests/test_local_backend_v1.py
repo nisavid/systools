@@ -95,6 +95,9 @@ installation = "qwen"
 
 
 class _NeverCalled:
+    def check_adoption(self, path: str) -> None:
+        """Previewing an adoption checks its path, and calls nothing else."""
+
     def __getattr__(self, name):
         raise AssertionError(f"unexpected port call: {name}")
 
@@ -240,6 +243,95 @@ class TestLocalOperationBackend:
             model_intelligence=ports.get("model_intelligence", _ModelIntelligence()),
         )
         return backend, state
+
+    @pytest.mark.parametrize(
+        ("name", "parameters", "fingerprint"),
+        [
+            (
+                "gateway.configure",
+                {"host": "127.0.0.1", "port": 8766},
+                "2ae6d3fa0489c2d6c477bd2f222332468d723b28a63540dac85c447a616f6c28",
+            ),
+            (
+                "service.create",
+                {
+                    "service": "new",
+                    "resource": "new",
+                    "model_alias": "coding",
+                    "runtime": "optiq-0.2.18",
+                    "route": "new",
+                    "activation": "manual",
+                    "pinned": False,
+                    "options": {"mtp": True, "max_context": 131072},
+                },
+                "e68ef2d776a909aa5f08cad5b100f2d457ca07868f1a738d9c70a4aa57b0caa6",
+            ),
+            (
+                "service.create",
+                {
+                    "service": "coding",
+                    "resource": "coding",
+                    "model_alias": "coding",
+                    "runtime": "optiq-0.2.18",
+                    "route": "coding",
+                    "activation": "supervisor",
+                    "pinned": True,
+                    "options": {"kv_config": "kv_config.json", "\u00e9": 1.5},
+                },
+                "f36c026b8dc3dda0b5571b3ea24e9a08f25b8a8568684fa61ea0a435b3c5a76b",
+            ),
+            (
+                "service.edit",
+                {"resource": "chat", "pinned": True},
+                "e3324844927f43fe7de0a60e3a37498be975e0d27d0d33522909d3114365ba6d",
+            ),
+            (
+                "model.trust",
+                {
+                    "resource": "qwen",
+                    "runtime": "optiq-0.2.18",
+                    "revision": "a" * 40,
+                    "accepted_risks": ("remote_code",),
+                },
+                "c6834ae2d9ed121ffc14f1be5d9f33a195598eb4ea3c96d6d1949cd4b3d66f2d",
+            ),
+            (
+                "model.uninstall",
+                {"resource": "coding"},
+                "974a3d00371fe57d620244f460a465e593f4c0f9db479a6b8206cfa2481fa958",
+            ),
+            (
+                "client.configure",
+                {"client": "codex", "service": "coding"},
+                "a254fea03aaf0888143d2e5dcfd8479adb3aebf30f663c7b361be88d33090e1f",
+            ),
+        ],
+    )
+    def test_plan_fingerprints_are_the_ones_released_versions_compute(
+        self, tmp_path: Path, name: str, parameters: dict, fingerprint: str
+    ) -> None:
+        # Recorded from the code before the plan moved to mutation_plan.py. Plans
+        # that show a Runtime Installation are left out: its capabilities are a
+        # set, so that fingerprint differs from one process to the next.
+        backend, _state = self._backend(tmp_path)
+
+        prepared = backend.prepare(OperationRequest(name, parameters))
+
+        assert prepared.events[0]["plan_fingerprint"] == f"sha256:{fingerprint}"
+
+    def test_plan_fingerprint_without_a_config_file_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        backend, _state = self._backend(tmp_path)
+        (tmp_path / "config.toml").unlink()
+
+        prepared = backend.prepare(
+            OperationRequest("gateway.configure", {"host": "127.0.0.1", "port": 8766})
+        )
+
+        assert prepared.events[0]["plan_fingerprint"] == (
+            "sha256:d2ddea91551a50477fc0fbe465dc9e54f5699cc2a342c16ba4072bd586df8b0a"
+        )
 
     def test_empty_status_reports_stopped_without_activating_supervisor(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1053,7 +1145,9 @@ class TestLocalOperationBackend:
     @staticmethod
     def _parameters(name):
         if name.startswith("runtime."):
-            if name in {"runtime.install", "runtime.adopt", "runtime.available"}:
+            if name == "runtime.adopt":
+                return {"runtime": "optiq", "path": "/tmp/external-runtime"}
+            if name in {"runtime.install", "runtime.available"}:
                 return {"runtime": "optiq"}
             return {"resource": "optiq-0.2.18"}
         if name == "model.search":

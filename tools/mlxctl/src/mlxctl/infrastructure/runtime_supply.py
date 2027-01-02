@@ -94,6 +94,10 @@ class RuntimeProbe(Protocol):
         self, definition: RuntimeDefinition, root: Path
     ) -> RuntimeProbeResult: ...
 
+    def packages(self, root: Path) -> Mapping[str, str]:
+        """Return the version of each package installed in the environment."""
+        ...
+
 
 class SubprocessCommandRunner:
     """Run an exact argv directly, never through a shell."""
@@ -177,6 +181,32 @@ class SubprocessRuntimeProbe:
                 re.findall(r"--[A-Za-z0-9][A-Za-z0-9-]*", output)
             ),
         )
+
+    def packages(self, root: Path) -> Mapping[str, str]:
+        result = self._execute(
+            (
+                str(root / "bin/python"),
+                "-c",
+                (
+                    "import importlib.metadata, json; "
+                    "print(json.dumps([[item.metadata['Name'], item.version] "
+                    "for item in importlib.metadata.distributions()]))"
+                ),
+            )
+        )
+        if getattr(result, "returncode", 1) != 0:
+            raise RuntimeSupplyError(
+                f"runtime package probe failed: {self._detail(result)}"
+            )
+        try:
+            return {
+                str(name): str(version)
+                for name, version in json.loads(str(getattr(result, "stdout", "")))
+            }
+        except (TypeError, ValueError) as error:
+            raise RuntimeSupplyError(
+                "runtime package probe returned invalid output"
+            ) from error
 
     def _execute(self, argv: tuple[str, ...]):
         try:
@@ -331,11 +361,7 @@ class RuntimeManager:
     ) -> RuntimeInstallation:
         bundle = self._bundle(bundle_id)
         lock_path = Path(bundle.lock_path)
-        actual_hash = sha256(lock_path.read_bytes()).hexdigest()
-        if actual_hash != bundle.lock_sha256:
-            raise RuntimeSupplyError(
-                f"tested bundle '{bundle.bundle_id}' lock integrity mismatch"
-            )
+        _read_lock(bundle)
         return self._install(
             installation_id=bundle.bundle_id,
             runtime=bundle.runtime,
@@ -352,6 +378,46 @@ class RuntimeManager:
                 str(stage / "bin/python"),
                 str(lock_path),
             ),
+        )
+
+    def verify_tested(
+        self, bundle_id: str, installation_root: Path
+    ) -> RuntimeInstallation:
+        """Probe an existing tested installation and compare it with its lock.
+
+        This runs the installation's Python and launcher. It compares the names
+        and versions of the installed packages, not the contents of their files.
+        """
+
+        bundle = self._bundle(bundle_id)
+        locked = _locked_packages(_read_lock(bundle))
+        root = installation_root.expanduser().resolve() / bundle.bundle_id
+        if not root.is_dir():
+            raise RuntimeSupplyError(f"its folder does not exist: {root}")
+        result = self._probe.probe(self._catalogue.definition(bundle.runtime), root)
+        found = {
+            _normalized_name(name): _normalized_version(version)
+            for name, version in self._probe.packages(root).items()
+        }
+        different = sorted(
+            name
+            for name in locked.keys() | found.keys()
+            if locked.get(name) != found.get(name)
+        )
+        if different:
+            raise RuntimeSupplyError(
+                "its packages are not the ones in the tested lock: "
+                + ", ".join(different[:5])
+                + (f", and {len(different) - 5} more" if len(different) > 5 else "")
+            )
+        return self._installation(
+            installation_id=bundle.bundle_id,
+            runtime=bundle.runtime,
+            expected_version=bundle.version,
+            provenance="tested",
+            bundle_id=bundle.bundle_id,
+            root=root,
+            result=result,
         )
 
     def install_custom(
@@ -424,11 +490,19 @@ class RuntimeManager:
         stage = root / f".{installation_id}.staging-{staging_token}"
         if stage.exists():
             raise FileExistsError(f"runtime staging path already exists: {stage}")
+        created = stage
         try:
-            self._runner.run(("uv", "venv", "--python", python, str(stage)))
+            # The environment is built in staging and renamed, so its console
+            # scripts must not point at the staging path.
+            self._runner.run(
+                ("uv", "venv", "--relocatable", "--python", python, str(stage))
+            )
             self._runner.run(install_argv(stage))
-            result = self._probe.probe(definition, stage)
-            installation = self._installation(
+            stage.replace(final)
+            created = final
+            # Probe where the runtime will run from, not where it was built.
+            result = self._probe.probe(definition, final)
+            return self._installation(
                 installation_id=installation_id,
                 runtime=runtime,
                 expected_version=expected_version,
@@ -437,11 +511,9 @@ class RuntimeManager:
                 root=final,
                 result=result,
             )
-            stage.replace(final)
-            return installation
-        except Exception:
-            if stage.exists():
-                shutil.rmtree(stage)
+        except BaseException:
+            if created.exists():
+                shutil.rmtree(created)
             raise
 
     def _installation(
@@ -485,6 +557,39 @@ class RuntimeManager:
             if bundle.bundle_id == bundle_id:
                 return bundle
         raise KeyError(f"unknown tested runtime bundle: {bundle_id}")
+
+
+def _read_lock(bundle: TestedRuntimeBundle) -> str:
+    payload = Path(bundle.lock_path).read_bytes()
+    if sha256(payload).hexdigest() != bundle.lock_sha256:
+        raise RuntimeSupplyError(
+            f"tested bundle '{bundle.bundle_id}' lock integrity mismatch"
+        )
+    return payload.decode("utf-8")
+
+
+def _locked_packages(lock: str) -> dict[str, str]:
+    """Read the exact pins of a uv-compiled lock without extras or markers."""
+
+    packages: dict[str, str] = {}
+    for line in lock.splitlines():
+        if not line.strip() or line.startswith((" ", "#")):
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9._-]+)==([^\s;]+)(?: \\)?", line)
+        if match is None:
+            raise RuntimeSupplyError(f"tested lock has an unsupported line: {line!r}")
+        packages[_normalized_name(match[1])] = _normalized_version(match[2])
+    return packages
+
+
+def _normalized_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _normalized_version(version: str) -> str:
+    """Drop leading zeros, which package metadata may keep and locks do not."""
+
+    return re.sub(r"\d+", lambda match: str(int(match[0])), version.lower())
 
 
 @dataclass(frozen=True)
@@ -577,11 +682,11 @@ class RuntimeChangePlanner:
             raise RuntimeSupplyError("runtime transitions require the same definition")
 
 
-_SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
+SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 
 
 def _validate_component(value: str, label: str) -> None:
-    if not _SAFE_COMPONENT.fullmatch(value):
+    if not SAFE_COMPONENT.fullmatch(value):
         raise RuntimeSupplyError(f"invalid {label}: {value!r}")
 
 

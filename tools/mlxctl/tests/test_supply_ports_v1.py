@@ -2,15 +2,17 @@ import hashlib
 import json
 from collections.abc import Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
 from mlxctl.application.config_schema import validate_config
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.control_protocol import MAX_FRAME_BYTES
 from mlxctl.infrastructure.model_intelligence import (
@@ -36,6 +38,8 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeCatalogue,
     RuntimeInstallation,
     RuntimeManager,
+    RuntimeSupplyError,
+    SubprocessRuntimeProbe,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import (
@@ -58,6 +62,16 @@ class FakeRuntimeManager:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.calls: list[tuple[object, ...]] = []
+        self.verified: RuntimeInstallation | Exception | None = None
+
+    def verify_tested(
+        self, bundle_id: str, installation_root: Path
+    ) -> RuntimeInstallation:
+        self.calls.append(("verify_tested", bundle_id, installation_root))
+        if isinstance(self.verified, Exception):
+            raise self.verified
+        assert self.verified is not None
+        return self.verified
 
     def install_tested(
         self, bundle_id: str, installation_root: Path
@@ -353,6 +367,164 @@ port = 8766
         assert isinstance(result["plan"], Mapping)
         assert result["plan"]["operation"] == "install"
 
+    def _registered_optiq(self):
+        manager = FakeRuntimeManager(self.root / "runtimes")
+        port = RuntimeSupplyPort(
+            cast(RuntimeManager, manager), self.store, self.root / "runtimes"
+        )
+        installed = port.execute("runtime.install", {"runtime": "optiq"})
+        bundle_id = str(installed["bundle_id"])
+        manager.verified = manager._installation(
+            bundle_id, "optiq", str(installed["version"]), "tested", bundle_id=bundle_id
+        )
+        manager.calls.clear()
+        return port, manager, installed
+
+    def test_registered_runtime_is_checked_and_accepted_without_reinstalling(
+        self,
+    ) -> None:
+        port, manager, installed = self._registered_optiq()
+        before = self.store.load().revision
+
+        accepted = port.execute(
+            "runtime.install", {"runtime": "optiq", "accept_existing": True}
+        )
+
+        assert accepted == installed
+        assert [call[0] for call in manager.calls] == ["verify_tested"]
+        assert self.store.load().revision == before
+
+    def test_registered_runtime_that_fails_a_check_is_refused(
+        self, subtests: pytest.Subtests
+    ) -> None:
+        port, manager, _installed = self._registered_optiq()
+        good = manager.verified
+        assert isinstance(good, RuntimeInstallation)
+        before = self.store.load().revision
+        request = {"runtime": "optiq", "accept_existing": True}
+
+        for reason, verified in (
+            ("launcher cannot run", RuntimeSupplyError("launcher cannot run")),
+            ("launcher is missing", FileNotFoundError("launcher is missing")),
+            ("differs from its record", replace(good, launcher=("/elsewhere",))),
+        ):
+            with subtests.test(reason=reason):
+                manager.verified = verified
+                with pytest.raises(ApplicationError, match=reason) as raised:
+                    port.execute("runtime.install", request)
+                assert raised.value.code == "runtime_unusable"
+
+        with subtests.test(reason="not installed by mlxctl"):
+            manager.verified = good
+            (good.root / ".mlxctl-runtime-owner.json").unlink()
+            with pytest.raises(ApplicationError) as raised:
+                port.execute("runtime.install", request)
+            assert raised.value.code == "runtime_unusable"
+
+        assert "install_tested" not in {call[0] for call in manager.calls}
+        assert self.store.load().revision == before
+
+    def test_finished_but_unregistered_runtime_is_checked_and_registered(self) -> None:
+        port, manager, installed = self._registered_optiq()
+        bundle_id = str(installed["bundle_id"])
+        port._remove_runtime_record(bundle_id)
+
+        accepted = port.execute(
+            "runtime.install", {"runtime": "optiq", "accept_existing": True}
+        )
+
+        assert accepted == installed
+        assert [call[0] for call in manager.calls] == ["verify_tested"]
+        assert bundle_id in self.store.load().value.runtimes
+
+    def test_unfinished_unregistered_runtime_is_left_to_the_normal_install(
+        self,
+    ) -> None:
+        port, manager, installed = self._registered_optiq()
+        port._remove_runtime_record(str(installed["bundle_id"]))
+        (Path(str(installed["root"])) / ".mlxctl-runtime-owner.json").unlink()
+
+        with pytest.raises(FileExistsError):
+            port.execute(
+                "runtime.install", {"runtime": "optiq", "accept_existing": True}
+            )
+
+        assert [call[0] for call in manager.calls] == ["install_tested"]
+
+    @pytest.mark.parametrize("registered", [True, False])
+    @pytest.mark.parametrize(
+        "damage", ["none", "symlink", "symlink loop", "no marker", "other marker"]
+    )
+    def test_python_of_a_runtime_folder_runs_only_after_the_folder_is_checked(
+        self, damage: str, registered: bool
+    ) -> None:
+        runtimes = self.root / "runtimes"
+        catalogue = RuntimeCatalogue.load_builtin()
+        bundle = next(
+            item for item in catalogue.tested_bundles if item.runtime == "optiq"
+        )
+        installation = FakeRuntimeManager(runtimes)._installation(
+            bundle.bundle_id,
+            "optiq",
+            bundle.version,
+            "tested",
+            bundle_id=bundle.bundle_id,
+        )
+        # A symlink loop does not count as an existing folder, so the normal
+        # install gets as far as its first command.
+        runner = Mock(run=Mock(side_effect=FileExistsError("normal install")))
+        manager = RuntimeManager(
+            catalogue,
+            runner=runner,
+            probe=SubprocessRuntimeProbe(),
+        )
+        port = RuntimeSupplyPort(manager, self.store, runtimes, catalogue=catalogue)
+        ran = self.root / "ran"
+        python = installation.root / "bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f"#!/bin/sh\necho ran > '{ran}'\nexit 1\n")
+        python.chmod(0o755)
+        launcher = Path(installation.launcher[0])
+        launcher.write_bytes(python.read_bytes())
+        launcher.chmod(0o755)
+        port.record_managed_installation(installation)
+        if registered:
+            port.persist_runtime(self.store, installation)
+        marker = installation.root / ".mlxctl-runtime-owner.json"
+        if damage == "symlink":
+            elsewhere = installation.root.rename(self.root / "elsewhere")
+            installation.root.symlink_to(elsewhere)
+        elif damage == "symlink loop":
+            installation.root.rename(self.root / "elsewhere")
+            installation.root.symlink_to(installation.root)
+        elif damage == "no marker":
+            marker.unlink()
+        elif damage == "other marker":
+            marker.write_text("{}")
+
+        with pytest.raises(ApplicationError if registered else FileExistsError) as (
+            raised
+        ):
+            port.execute(
+                "runtime.install", {"runtime": "optiq", "accept_existing": True}
+            )
+
+        if isinstance(raised.value, ApplicationError):
+            assert raised.value.code == "runtime_unusable"
+        assert ran.exists() is (damage == "none")
+
+    def test_accepting_a_registered_runtime_records_newly_known_options(self) -> None:
+        port, manager, installed = self._registered_optiq()
+        assert isinstance(manager.verified, RuntimeInstallation)
+        manager.verified = replace(
+            manager.verified, capabilities=frozenset({"model", "host", "port", "mtp"})
+        )
+
+        port.execute("runtime.install", {"runtime": "optiq", "accept_existing": True})
+
+        runtime = self.store.load().value.runtimes[str(installed["bundle_id"])]
+        assert "mtp" in runtime.capabilities
+
     def test_runtime_install_initializes_supported_v1_desired_state(self) -> None:
         store = ConfigStore(self.root / "fresh.toml", validate_config)
         manager = FakeRuntimeManager(self.root / "runtimes")
@@ -591,6 +763,31 @@ route = "coding"
         )
 
         assert files.removed == []
+
+    def test_runtime_adoption_refuses_paths_in_or_around_mlxctl_folders(self) -> None:
+        manager = FakeRuntimeManager(self.root / "runtimes")
+        owned = self.root / "owned"
+        (owned / "runtimes/mine").mkdir(parents=True)
+        (self.root / "link").symlink_to(owned / "runtimes/mine")
+        port = RuntimeSupplyPort(
+            cast(RuntimeManager, manager),
+            self.store,
+            self.root / "runtimes",
+            adoption_forbidden_roots=(owned / "runtimes",),
+        )
+        before = self.store.load().value.runtimes
+
+        for path in (
+            owned / "runtimes/mine",
+            owned / "runtimes",
+            owned,
+            self.root / "link",
+            owned / "other/../runtimes/mine",
+        ):
+            with pytest.raises(SupplyPortError, match="mlxctl-owned"):
+                port.execute("runtime.adopt", {"runtime": "optiq", "path": str(path)})
+
+        assert self.store.load().value.runtimes == before
 
     def test_runtime_remove_requires_a_direct_owned_child_and_exact_marker(
         self,

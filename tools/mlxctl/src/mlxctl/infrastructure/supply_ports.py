@@ -16,6 +16,7 @@ from typing import Protocol, cast
 import tomlkit
 
 from mlxctl.application.config_schema import ConfiguredRuntime, MlxctlConfig
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.model_intelligence import (
     ModelIntelligence,
@@ -43,6 +44,9 @@ from mlxctl.infrastructure.runtime_supply import (
     RuntimeManager,
 )
 
+# Proves that mlxctl made a Runtime Installation.
+RUNTIME_MARKER = ".mlxctl-runtime-owner.json"
+
 
 class SupplyPortError(ValueError):
     """A requested supply transition is invalid or unsafe."""
@@ -65,6 +69,29 @@ class AdoptedSnapshotObservation:
     fingerprint: str
 
 
+def refuse_owned_path(
+    path: Path, owned_roots: Iterable[str | Path], kind: str, advice: str
+) -> None:
+    """Refuse to adopt what mlxctl's own folders hold, or what holds one of them.
+
+    `mlxctl remove` deletes what is in those folders.
+    """
+
+    if any(_paths_overlap(path, Path(root)) for root in owned_roots):
+        raise SupplyPortError(
+            f"adopted {kind} path overlaps mlxctl-owned data; {advice} outside "
+            "mlxctl config, state, data, and log roots"
+        )
+
+
+def refuse_owned_runtime(path: str, owned_roots: Iterable[str | Path]) -> None:
+    """Refuse to adopt a runtime environment in or around mlxctl's folders."""
+
+    refuse_owned_path(
+        Path(path).expanduser(), owned_roots, "runtime", "use an environment"
+    )
+
+
 def inspect_adopted_snapshot(
     path: str | Path,
     *,
@@ -82,12 +109,7 @@ def inspect_adopted_snapshot(
     except OSError as error:
         raise SupplyPortError(f"adopted model path is unavailable: {root}") from error
     root = resolved_root
-    for owned_root in forbidden_roots:
-        if _paths_overlap(root, Path(owned_root)):
-            raise SupplyPortError(
-                "adopted model path overlaps mlxctl-owned data; move the snapshot "
-                "outside mlxctl config, state, data, and log roots"
-            )
+    refuse_owned_path(root, forbidden_roots, "model", "move the snapshot")
     for cached_root in cached_roots:
         if _paths_overlap(root, Path(cached_root)):
             raise SupplyPortError(
@@ -497,8 +519,10 @@ class RuntimeSupplyPort:
         catalogue: RuntimeCatalogue | None = None,
         planner: RuntimeChangePlanner | None = None,
         filesystem: RuntimeFilesystem | None = None,
+        adoption_forbidden_roots: tuple[str | Path, ...] = (),
     ) -> None:
         self._manager = manager
+        self._adoption_forbidden_roots = adoption_forbidden_roots
         self._config_store = config_store
         self._installation_root = _prepare_runtime_root(installation_root)
         self._catalogue = catalogue or RuntimeCatalogue.load_builtin()
@@ -553,10 +577,17 @@ class RuntimeSupplyPort:
                     "publish desired state",
                 ),
             )
+            lock_sha256 = bundle.lock_sha256
+            if parameters.get("accept_existing") is True:
+                existing = self._existing_tested(bundle.bundle_id)
+                if existing is not None:
+                    return {
+                        **_runtime_result(existing, plan),
+                        "lock_sha256": lock_sha256,
+                    }
             installation = self._manager.install_tested(
                 bundle.bundle_id, self._installation_root
             )
-            lock_sha256 = bundle.lock_sha256
         elif channel == "custom":
             if version is None:
                 raise SupplyPortError("custom runtime installation requires version")
@@ -586,9 +617,54 @@ class RuntimeSupplyPort:
         result["lock_sha256"] = lock_sha256
         return result
 
+    def _existing_tested(self, bundle_id: str) -> RuntimeInstallation | None:
+        """Return the bundle's installation if its folder and packages check out.
+
+        The folder is checked before anything in it runs. An installation that
+        mlxctl finished but never registered is registered now. One that fails is
+        an error if it is registered, because services may use it. Otherwise it is
+        left to the normal install, which reports the folder that is in its way.
+        """
+
+        runtimes = (
+            self._config_store.load().value.runtimes
+            if self._config_store.exists
+            else {}
+        )
+        registered = (
+            _runtime_installation(runtimes, bundle_id)
+            if bundle_id in runtimes
+            else None
+        )
+        try:
+            validate_managed_installation(
+                bundle_id,
+                self._installation_root / bundle_id,
+                self._installation_root,
+            )
+            verified = self._manager.verify_tested(bundle_id, self._installation_root)
+            if registered is not None and registered != replace(
+                verified, capabilities=registered.capabilities
+            ):
+                raise SupplyPortError("it differs from its record in desired state")
+        except (OSError, ValueError) as error:
+            if registered is None:
+                return None
+            raise ApplicationError(
+                "runtime_unusable",
+                f"Runtime Installation {bundle_id} is registered but cannot be "
+                f"used: {error}",
+            ) from error
+        if verified != registered:
+            # Not registered yet, or registered by an mlxctl version that knew
+            # other launch options.
+            self.persist_runtime(self._config_store, verified)
+        return verified
+
     def _adopt(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         runtime = _required(parameters, "runtime")
         path = Path(_required(parameters, "path"))
+        refuse_owned_runtime(str(path), self._adoption_forbidden_roots)
         installation = self._manager.adopt_custom(runtime, path)
         plan = _runtime_intent_plan(
             "adopt",
@@ -703,7 +779,11 @@ class RuntimeSupplyPort:
             )
         _require_confirmed(parameters, "runtime removal")
         if installation.provenance != "adopted":
-            self._validate_managed_installation(installation)
+            validate_managed_installation(
+                installation.installation_id,
+                installation.root,
+                self._installation_root,
+            )
             self._filesystem.remove(installation.root)
         self._remove_runtime_record(resource)
         return {
@@ -735,7 +815,11 @@ class RuntimeSupplyPort:
             _require_confirmed(parameters, "runtime pruning")
         for installation in candidates:
             if installation.provenance != "adopted":
-                self._validate_managed_installation(installation)
+                validate_managed_installation(
+                    installation.installation_id,
+                    installation.root,
+                    self._installation_root,
+                )
         for installation in candidates:
             if installation.provenance != "adopted":
                 self._filesystem.remove(installation.root)
@@ -753,7 +837,7 @@ class RuntimeSupplyPort:
             self._installation_root,
             installation.installation_id,
         )
-        marker = root / ".mlxctl-runtime-owner.json"
+        marker = root / RUNTIME_MARKER
         payload = json.dumps(
             {
                 "installation_id": installation.installation_id,
@@ -788,49 +872,6 @@ class RuntimeSupplyPort:
             raise
         else:
             os.close(descriptor)
-
-    def _validate_managed_installation(self, installation: RuntimeInstallation) -> None:
-        root = _validate_runtime_directory(
-            installation.root,
-            self._installation_root,
-            installation.installation_id,
-        )
-        marker = root / ".mlxctl-runtime-owner.json"
-        try:
-            descriptor = os.open(
-                marker,
-                os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
-            )
-        except OSError as error:
-            raise SupplyPortError(
-                f"runtime ownership marker is missing or unsafe: {marker}"
-            ) from error
-        try:
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-                raise SupplyPortError(
-                    f"runtime ownership marker is not a private file: {marker}"
-                )
-            with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                raw = stream.read(16 * 1024 + 1)
-        finally:
-            os.close(descriptor)
-        if len(raw) > 16 * 1024:
-            raise SupplyPortError("runtime ownership marker exceeds the size limit")
-        expected = {
-            "installation_id": installation.installation_id,
-            "owner": "mlxctl",
-            "root": str(root),
-            "schema_version": 1,
-        }
-        try:
-            observed = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise SupplyPortError("runtime ownership marker is invalid") from error
-        if observed != expected:
-            raise SupplyPortError(
-                "runtime ownership marker does not match the registry"
-            )
 
     def _tested_bundle(self, runtime: str, bundle_id: str | None):
         choices = tuple(
@@ -1746,13 +1787,13 @@ def _validate_runtime_directory(
     candidate = path.expanduser()
     try:
         metadata = candidate.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):  # nor a symlink to one
+            raise SupplyPortError(f"managed runtime is not a directory: {path}")
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as error:
         raise SupplyPortError(
             f"managed runtime directory is missing: {path}"
         ) from error
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-        raise SupplyPortError(f"managed runtime is not a directory: {path}")
     if metadata.st_uid != os.getuid():
         raise SupplyPortError(f"managed runtime is not user-owned: {path}")
     if resolved.parent != installation_root or resolved.name != installation_id:
@@ -1761,3 +1802,45 @@ def _validate_runtime_directory(
             "installation identity"
         )
     return resolved
+
+
+def validate_managed_installation(
+    installation_id: str, path: Path, installation_root: Path
+) -> None:
+    """Check the folder and its ownership marker without running anything."""
+
+    root = _validate_runtime_directory(path, installation_root, installation_id)
+    marker = root / RUNTIME_MARKER
+    try:
+        descriptor = os.open(
+            marker,
+            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as error:
+        raise SupplyPortError(
+            f"runtime ownership marker is missing or unsafe: {marker}"
+        ) from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise SupplyPortError(
+                f"runtime ownership marker is not a private file: {marker}"
+            )
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(16 * 1024 + 1)
+    finally:
+        os.close(descriptor)
+    if len(raw) > 16 * 1024:
+        raise SupplyPortError("runtime ownership marker exceeds the size limit")
+    expected = {
+        "installation_id": installation_id,
+        "owner": "mlxctl",
+        "root": str(root),
+        "schema_version": 1,
+    }
+    try:
+        observed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SupplyPortError("runtime ownership marker is invalid") from error
+    if observed != expected:
+        raise SupplyPortError("runtime ownership marker does not match the registry")

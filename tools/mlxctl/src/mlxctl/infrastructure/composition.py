@@ -21,7 +21,10 @@ from mlxctl.infrastructure.host_integration import (
 from mlxctl.infrastructure.local_backend import LocalOperationBackend, OperationPort
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
 from mlxctl.infrastructure.runtime_supply import RuntimeCatalogue
-from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.state_store import (
+    OperationalStateStore,
+    check_existing_database,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +57,7 @@ def compose_application(
 ) -> ApplicationComposition:
     """Bind concrete owners without activating any managed process."""
 
+    check_existing_database(paths.state_db)
     paths.prepare()
     config = config_store or ConfigStore(paths.config_file, validate_config)
     state = state_store or OperationalStateStore(paths.state_db)

@@ -21,6 +21,9 @@ from mlxctl.infrastructure.gateway import GatewayRoute
 class CapabilityValidationError(ValueError):
     """An exact Runtime Installation cannot satisfy a requested launch."""
 
+    # "runtime" or "model" if that installation itself cannot be used.
+    unusable: str = ""
+
 
 class ServiceNotFoundError(KeyError):
     """Desired state has no Inference Service with the requested name."""
@@ -74,12 +77,29 @@ class ServiceRunStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class LaunchProblem:
+    """Why a service cannot be launched the way it is configured now."""
+
+    reason: str
+    unusable: str = ""  # as in CapabilityValidationError
+
+    @classmethod
+    def of(cls, error: ValueError) -> LaunchProblem:
+        reason = f"{error}: {error.__cause__}" if error.__cause__ else str(error)
+        return cls(reason, getattr(error, "unusable", ""))
+
+
+@dataclass(frozen=True, slots=True)
 class ServiceTransition:
     """A correlated lifecycle result suitable for CLI, TUI, and protocol use."""
 
     operation_id: str
     run: ServiceRunStatus
     supervisor_started: bool = False
+    # Whether the run has the service's current configuration; None if unknown,
+    # either because the Supervisor recovered the run or because of the problem.
+    matches_configuration: bool | None = True
+    launch_problem: LaunchProblem | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +377,13 @@ class Supervisor:
                 ServiceRunState.READY,
                 ServiceRunState.UNHEALTHY,
             }:
-                return ServiceTransition("none", current.status)
+                matches, problem = self._compare_locked(current, service)
+                return ServiceTransition(
+                    "none",
+                    current.status,
+                    matches_configuration=matches,
+                    launch_problem=problem,
+                )
             if self._memory_pressure.current() is PressureLevel.CRITICAL:
                 operation_id = self._begin_operation_locked("service.start", name)
                 rejected = ServiceRunStatus(
@@ -390,7 +416,12 @@ class Supervisor:
                 )
                 self._persist_run_locked(self._runs[name])
                 self._finish_operation_locked(operation_id, rejected.state.value)
-                return ServiceTransition(operation_id, rejected, needs_start)
+                return ServiceTransition(
+                    operation_id,
+                    rejected,
+                    needs_start,
+                    launch_problem=LaunchProblem.of(error),
+                )
 
             starting = ServiceRunStatus(
                 name, run_id, ServiceRunState.STARTING, upstream_port=port
@@ -462,9 +493,7 @@ class Supervisor:
         """Stop one Service Run without disturbing sibling runs."""
 
         with self._lock:
-            service = self._desired_state.service(name)
-            if service is None:
-                raise ServiceNotFoundError(name)
+            service = self._known_service_locked(name)
             run = self._runs.get(name)
             operation_id = self._begin_operation_locked("service.stop", name)
             if run is None or run.status.state in {
@@ -503,11 +532,8 @@ class Supervisor:
     def drain_service(self, name: str) -> ServiceDrainStatus:
         """Reject new work for one route and wait boundedly for active work."""
 
-        service = self._desired_state.service(name)
-        if service is None:
-            raise ServiceNotFoundError(name)
-        route = self._gateway_route(service)
         with self._lock:
+            route = self._gateway_route(self._known_service_locked(name))
             run = self._runs.get(name)
             endpoint = (
                 f"http://127.0.0.1:{run.status.upstream_port}"
@@ -650,23 +676,13 @@ class Supervisor:
                         )
                         self._gateway.set_route(route, "stopped", None)
                     else:
-                        launch_changed = False
-                        if (
-                            run.launch is not None
-                            and run.status.upstream_port is not None
-                        ):
-                            try:
-                                current_launch = self._runtime_supply.prepare_launch(
-                                    service,
-                                    "127.0.0.1",
-                                    run.status.upstream_port,
-                                )
-                            except (CapabilityValidationError, ValueError):
-                                current_launch = run.launch
-                            launch_changed = current_launch != run.launch
-                        if (
-                            run.service != service or launch_changed
-                        ) and not self._gateway.is_busy(
+                        # A recovered run has no launch to compare, only its service.
+                        matches = (
+                            run.service == service
+                            if run.launch is None
+                            else self._compare_locked(run, service)[0]
+                        )
+                        if matches is False and not self._gateway.is_busy(
                             self._gateway_route(run.service)
                         ):
                             changed.append((name, service))
@@ -697,6 +713,23 @@ class Supervisor:
             tuple(restarted),
             pressure.stopped_services,
         )
+
+    def _compare_locked(
+        self, run: _Run, service: InferenceService
+    ) -> tuple[bool | None, LaunchProblem | None]:
+        """Say whether a run would be launched the same way now, or why not known."""
+
+        if run.service != service:
+            return False, None
+        if run.status.upstream_port is None:
+            return None, None
+        try:
+            launch = self._runtime_supply.prepare_launch(
+                service, "127.0.0.1", run.status.upstream_port
+            )
+        except (CapabilityValidationError, ValueError) as error:
+            return None, LaunchProblem.of(error)
+        return None if run.launch is None else launch == run.launch, None
 
     def list_routes(self) -> tuple[GatewayRoute, ...]:
         """Return Gateway routes without starting stopped services."""
@@ -855,6 +888,17 @@ class Supervisor:
                 self._finish_operation_locked(
                     operation_id, "failed", error=run.status.error
                 )
+
+    def _known_service_locked(self, name: str) -> InferenceService:
+        """Find a service to wind down, even after its definition was deleted."""
+
+        service = self._desired_state.service(name)
+        if service is not None:
+            return service
+        run = self._runs.get(name)
+        if run is None:
+            raise ServiceNotFoundError(name)
+        return run.service
 
     def _terminate_locked(self, run: _Run) -> None:
         process = run.process

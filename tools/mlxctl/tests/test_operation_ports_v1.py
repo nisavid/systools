@@ -24,7 +24,7 @@ from mlxctl.infrastructure.operation_ports import (
     RemoteOperationPort,
     SupervisorOperationPort,
 )
-from mlxctl.infrastructure.supervisor_v1 import Supervisor
+from mlxctl.infrastructure.supervisor_v1 import ServiceNotFoundError, Supervisor
 
 Result = TypeVar("Result")
 
@@ -176,6 +176,18 @@ class TestOperationPort:
             ("drain_service", "coding"),
             ("stop",),
         ]
+
+    def test_direct_port_reports_an_unknown_service_as_a_missing_resource(self) -> None:
+        class UnknownService(FakeSupervisor):
+            def stop_service(self, name):
+                raise ServiceNotFoundError(name)
+
+        port = SupervisorOperationPort(cast(Supervisor, UnknownService()))
+
+        with pytest.raises(ApplicationError, match="'coding'") as raised:
+            port.execute("service.stop", {"resource": "coding"})
+
+        assert raised.value.code == "resource_not_found"
 
     def test_client_port_uses_one_preview_apply_test_remove_contract(self) -> None:
         adapter = FakeClientAdapter()

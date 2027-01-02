@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import plistlib
+import shutil
 import socket
 import stat
 import tempfile
@@ -11,12 +14,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
+import psutil
 import pytest
 from huggingface_hub import scan_cache_dir
+from typer.testing import CliRunner
 
+from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.dispatch import Dispatcher as OperationDispatcher
@@ -32,7 +39,8 @@ from mlxctl.infrastructure.model_supply import (
     CacheInventory,
     ModelSupply,
 )
-from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.owned_files import MODE_NOTE, OwnedFiles
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production import (
     _ActivatingOperationOwner,
     _GatewayMutationGuard,
@@ -53,10 +61,15 @@ from mlxctl.infrastructure.production_host import (
     coherent_client_context,
     configured_model_installations,
     default_sampling,
+    files_to_remove,
+    removal_inventory,
     resolve_uv,
+    tree_size,
 )
+from mlxctl.infrastructure.recorded_runs import RecordedRuns
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import ExactRevisionModelSecurity
+from mlxctl.interfaces.cli import build_cli
 
 
 class _Port:
@@ -67,6 +80,14 @@ class _Port:
     def execute(self, operation, parameters):
         self.calls.append((operation, dict(parameters)))
         return dict(self.result)
+
+
+def _no_process(pid: int) -> psutil.Process:
+    raise psutil.NoSuchProcess(pid)
+
+
+def _recorded_runs(state: OperationalStateStore) -> RecordedRuns:
+    return RecordedRuns(state, process_factory=_no_process)
 
 
 class _Activator:
@@ -91,6 +112,12 @@ class _Launchd:
 
     def status(self):
         return _LaunchdStatus(self.running, self.registered)
+
+    def owned_plist(self):
+        return None
+
+    def kept_plist(self):
+        return None
 
     def bootout(self):
         self.bootout_calls += 1
@@ -202,6 +229,8 @@ class TestProductionComposition:
             remote,
             cast(LaunchdAdapter, _Launchd(running=False)),
             cast(LaunchdSupervisorActivator, activator),
+            Path("/unused/mlxd.sock"),
+            cast(RecordedRuns, None),
         )
         result = owner.execute("supervisor.start", {})
 
@@ -218,6 +247,8 @@ class TestProductionComposition:
             remote,
             cast(LaunchdAdapter, launchd),
             cast(LaunchdSupervisorActivator, activator),
+            Path("/unused/mlxd.sock"),
+            cast(RecordedRuns, None),
         )
         result = owner.execute("supervisor.start", {})
 
@@ -256,6 +287,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -273,6 +305,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -297,6 +330,7 @@ class TestProductionComposition:
                 path,
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -318,6 +352,7 @@ class TestProductionComposition:
                 path,
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -377,6 +412,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 state,
                 config,
+                _recorded_runs(state),
                 clock=lambda: next(versions),
             )
 
@@ -542,15 +578,32 @@ class TestProductionComposition:
                 "path": str(snapshot),
             }
 
-            with pytest.raises(Exception, match="mlxctl-owned"):
-                local.application.dispatcher.preview(
-                    OperationRequest("model.adopt", parameters)
-                )
+            runtime = {"runtime": "optiq", "path": str(snapshot)}
+            cli = build_cli(
+                local.application.dispatcher,
+                build_operation_catalogue(),
+                tui_launcher=lambda: 0,
+            )
+            for arguments in (
+                ["model", "adopt", "owner/model", "--revision", "a" * 40],
+                ["runtime", "adopt", "optiq"],
+            ):
+                command = [*arguments, "--path", str(snapshot), "--yes"]
+                shown = CliRunner().invoke(cli, command)
+                assert isinstance(shown.exception, SystemExit)
+                assert "mlxctl-owned" in shown.output
+                answer = CliRunner().invoke(cli, [*command, "--json"])
+                assert answer.exit_code != 0
+                error = json.loads(answer.output)["error"]
+                assert error["code"] == "adoption_refused"
+                assert "mlxctl-owned" in error["message"]
 
             daemon = compose_daemon(paths=paths, home=root)
             router = daemon._router_factory(lambda: None)
             with pytest.raises(ApplicationError, match="mlxctl-owned"):
                 router.execute("model.adopt", parameters)
+            with pytest.raises(ApplicationError, match="mlxctl-owned"):
+                router.execute("runtime.adopt", runtime)
 
     def test_launchd_definition_is_inactive_and_uses_private_module_target(
         self,
@@ -716,22 +769,90 @@ class TestProductionComposition:
             assert stopping.result()["state"] == "stopped"
             assert supervisor.calls == [("supervisor.stop", {})]
 
-    def test_state_removal_rejects_symlink_even_when_it_resolves_to_owned_path(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            owned = root / "owned"
-            owned.mkdir()
-            link = root / "link"
-            link.symlink_to(owned, target_is_directory=True)
-            remover = OwnedStateRemover((owned,))
+    def test_state_removal_deletes_only_what_was_reviewed(self, tmp_path) -> None:
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths, services=["coding"])
+        paths.config_file.write_text("schema_version = 1\n")
+        reviewed = files().listing().lasting()
+        late = paths.log_dir / "coding.log"
+        late.write_text("x")
+        lock = paths.config_dir / "config.toml.lock"  # comes and goes
+        lock.write_text("")
+        remover = OwnedStateRemover(files, confirm_stopped=lambda: None)
 
-            with pytest.raises(ApplicationError, match="outside mlxctl ownership"):
-                remover.execute(
-                    "state.remove", {"paths": [str(link)], "confirmed": True}
-                )
-            assert owned.exists()
+        result = remover.execute("state.remove", {"paths": reviewed, "confirmed": True})
+
+        assert late.exists()
+        assert not paths.config_dir.exists()
+        assert not paths.data_dir.exists()
+        assert str(lock) in cast(list, result["removed_paths"])
+        assert str(paths.config_dir) in cast(list, result["removed_paths"])
+        assert result["stays"] == [
+            {
+                "folder": str(paths.log_dir),
+                "count": 1,
+                "names": ("coding.log",),
+                "reason": "It was not in the plan that you confirmed, and a later "
+                "removal may not recognize this log. Delete it yourself if you do "
+                "not need it.",
+                "note": MODE_NOTE,
+            }
+        ]
+
+    def test_state_removal_says_how_to_delete_what_appeared_meanwhile(
+        self, tmp_path
+    ) -> None:
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths)
+        reviewed = files().listing().lasting()
+        (paths.runtime_dir / f".optiq-1.staging-{'0' * 32}").mkdir()
+
+        result = OwnedStateRemover(files, confirm_stopped=lambda: None).execute(
+            "state.remove", {"paths": reviewed, "confirmed": True}
+        )
+
+        rows = {row["folder"]: row["reason"] for row in cast(list, result["stays"])}
+        assert rows == {
+            str(paths.runtime_dir): "It was not in the plan that you confirmed. Run "
+            "`mlxctl remove` again to delete it.",
+        }
+
+    def test_state_removal_reports_an_empty_folder_it_cannot_delete(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths)
+        rmdir = os.rmdir
+        logs = paths.log_dir.stat().st_ino
+
+        def fail_for_logs(path: str, **options: Any) -> None:
+            if os.stat(path, **options).st_ino == logs:
+                raise OSError(16, "Resource busy")
+            rmdir(path, **options)
+
+        monkeypatch.setattr(os, "rmdir", fail_for_logs)
+
+        result = OwnedStateRemover(files, confirm_stopped=lambda: None).execute(
+            "state.remove", {"paths": files().listing().lasting(), "confirmed": True}
+        )
+
+        (row,) = cast(list, result["stays"])
+        assert (row["folder"], row["count"]) == (str(paths.log_dir), 0)
+        assert "Resource busy" in row["reason"]
+
+    def test_state_removal_looks_for_files_only_once_mlxd_is_gone(self) -> None:
+        def running() -> None:
+            raise ApplicationError("supervisor_running", "mlxd still answers")
+
+        remover = OwnedStateRemover(
+            lambda: pytest.fail("mlxd can still write files"), confirm_stopped=running
+        )
+
+        with pytest.raises(ApplicationError, match="still answers"):
+            remover.execute("state.remove", {"paths": ["/x"], "confirmed": True})
 
     def test_recommended_setup_blocks_undersized_mac(self) -> None:
         with pytest.raises(ValueError, match="no recommended setup profile fits"):
@@ -822,7 +943,7 @@ class TestProductionComposition:
             return httpx.Response(
                 200,
                 request=httpx.Request("POST", url),
-                json={"choices": [{"message": {"content": "mlxctl ready"}}]},
+                json={"choices": [{"message": {"content": "Hello!"}}]},
             )
 
         monkeypatch.setattr("mlxctl.infrastructure.production_host.httpx.post", post)
@@ -836,7 +957,7 @@ class TestProductionComposition:
                 {
                     "endpoint": "http://127.0.0.1:8766/v1",
                     "model": "coding",
-                    "request": "Respond with exactly: mlxctl ready",
+                    "request": "Reply with a short greeting.",
                 },
             )
             client_request(
@@ -846,7 +967,7 @@ class TestProductionComposition:
                 credential=credential,
             )
 
-        assert result["text"] == "mlxctl ready"
+        assert result == {"ok": True, "text_in": "content"}
         assert [url for url, _ in calls] == [
             "http://127.0.0.1:8766/v1/chat/completions",
             "http://127.0.0.1:8766/v1/chat/completions",
@@ -926,6 +1047,111 @@ class TestProductionComposition:
             assert installations["adopted"].snapshot_path == snapshot
             assert installations["adopted"].provenance.source == "external-adopted"
             assert installations["adopted"].installation_id == f"owner/model@{revision}"
+
+
+class TestGatewayVerification:
+    @staticmethod
+    def _verify(monkeypatch: pytest.MonkeyPatch, **reply) -> Mapping[str, object]:
+        monkeypatch.setattr(
+            "mlxctl.infrastructure.production_host.httpx.post",
+            lambda url, **_options: httpx.Response(
+                200, request=httpx.Request("POST", url), **reply
+            ),
+        )
+        return GatewayVerificationPort().execute(
+            "verify.request",
+            {
+                "endpoint": "http://127.0.0.1:8766/v1",
+                "model": "coding",
+                "request": "Hi",
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("message", "field"),
+        [
+            ({"content": "Hello!"}, "content"),
+            ({"content": "Hello!", "reasoning": "A greeting"}, "content"),
+            ({"content": "Hello!", "reasoning": ["A greeting"]}, "content"),
+            ({"reasoning": "The user wants"}, "reasoning"),
+            ({"content": None, "reasoning": "The user wants"}, "reasoning"),
+            ({"content": " ", "reasoning": "The user wants"}, "reasoning"),
+        ],
+    )
+    def test_accepts_any_generated_text(self, monkeypatch, message, field):
+        result = self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+        assert result == {"ok": True, "text_in": field}
+
+    @pytest.mark.parametrize(
+        "message",
+        [{}, {"content": ""}, {"content": None, "reasoning": " \n"}],
+    )
+    def test_refuses_a_reply_without_text(self, monkeypatch, message):
+        with pytest.raises(
+            RuntimeError, match=r"message\.content and message\.reasoning are both"
+        ):
+            self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+    @pytest.mark.parametrize(
+        ("reply", "missing"),
+        [
+            ({"text": "<html>"}, "it is not JSON"),
+            ({"json": ["Hello!"]}, "it has no choices"),
+            ({"json": {"error": "busy"}}, "it has no choices"),
+            ({"json": {"choices": []}}, "it has no choices"),
+            ({"json": {"choices": ["Hello!"]}}, "its first choice has no message"),
+            ({"json": {"choices": [{}]}}, "its first choice has no message"),
+            (
+                {"json": {"choices": [{"message": {"content": ["Hello!"]}}]}},
+                r"message\.content is not text",
+            ),
+            (
+                {"json": {"choices": [{"message": {"reasoning": ["Hello!"]}}]}},
+                r"message\.reasoning is not text",
+            ),
+        ],
+    )
+    def test_says_what_a_malformed_reply_lacks(self, monkeypatch, reply, missing):
+        with pytest.raises(
+            RuntimeError, match=f"invalid chat-completions response: {missing}"
+        ):
+            self._verify(monkeypatch, **reply)
+
+
+class TestTreeSize:
+    def test_counts_regular_files_and_not_what_links_point_at(self, tmp_path: Path):
+        root = tmp_path / "logs"
+        (root / "old").mkdir(parents=True)
+        (root / "supervisor.log").write_bytes(b"12345")
+        (root / "old/supervisor.log").write_bytes(b"123")
+        (tmp_path / "elsewhere").write_bytes(b"1234567")
+        (root / "link").symlink_to(tmp_path / "elsewhere")
+        (tmp_path / "linked").symlink_to(root)
+
+        assert tree_size(root) == 8
+        assert tree_size(root / "supervisor.log") == 5
+        assert tree_size(tmp_path / "linked") == 0
+        assert tree_size(tmp_path / "missing") == 0
+
+    def test_skips_files_and_folders_that_disappear_while_it_counts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (tmp_path / "rotated").mkdir()
+        (tmp_path / "rotated/supervisor.log").write_bytes(b"123")
+        (tmp_path / "state.sqlite3-journal").write_bytes(b"1234567")
+        (tmp_path / "supervisor.log").write_bytes(b"12345")
+        walk = os.walk
+
+        def walk_while_files_disappear(root):
+            for entry in walk(root):
+                shutil.rmtree(tmp_path / "rotated")
+                (tmp_path / "state.sqlite3-journal").unlink()
+                yield entry
+
+        monkeypatch.setattr(os, "walk", walk_while_files_disappear)
+
+        assert tree_size(tmp_path) == 5
 
 
 class _FakeRouter(_Port):
@@ -1051,3 +1277,106 @@ class TestDaemonService:
         await asyncio.wait_for(service.serve(), timeout=1)
 
         assert sum(call[0] == "maintain" for call in routers[0].calls) >= 2
+
+
+def test_removal_lists_only_services_whose_latest_run_is_active(tmp_path) -> None:
+    paths = resolve_paths(home=tmp_path, environment={})
+    paths.prepare()
+    state = OperationalStateStore(paths.state_db)
+    runs = (
+        ("stopped-again", "1", "ready"),
+        ("stopped-again", "1", "stopped"),
+        ("restarted", "1", "ready"),
+        ("restarted", "1", "stopped"),
+        ("restarted", "2", "ready"),
+        ("half-stopped", "1", "stopping"),
+    )
+    for version, (service, run_id, run_state) in enumerate(runs):
+        state.put_snapshot(
+            {
+                "kind": "service_run",
+                "id": f"{service}/{run_id}",
+                "version": version,
+                "service": service,
+                "run_id": run_id,
+                "state": run_state,
+            }
+        )
+
+    inventory = removal_inventory(
+        paths,
+        cast(LaunchdAdapter, _Launchd(running=True)),
+        ConfigStore(paths.config_file, validate_config),
+        cast(
+            ModelSupply, SimpleNamespace(inventory=lambda: CacheInventory((), "", ()))
+        ),
+        tmp_path,
+    )
+
+    assert inventory.running_services == ("half-stopped", "restarted")
+    assert inventory.stays == ()
+    assert str(paths.state_db) in inventory.product_owned_paths
+    assert inventory.product_owned_bytes > 0
+
+
+@pytest.mark.parametrize("variable", ["MLXCTL_CONFIG_DIR", "XDG_CONFIG_HOME"])
+def test_removal_refuses_a_configuration_of_another_program(
+    tmp_path, variable: str
+) -> None:
+    paths = resolve_paths(home=tmp_path, environment={variable: str(tmp_path / "x")})
+    paths.prepare()
+    OperationalStateStore(paths.state_db)
+    content = 'theme = "dark"\napi_key = "sesame"\n'
+    paths.config_file.write_text(content)
+    config = ConfigStore(paths.config_file, validate_config)
+    supply = cast(
+        ModelSupply, SimpleNamespace(inventory=lambda: CacheInventory((), "", ()))
+    )
+    launchd = cast(LaunchdAdapter, _Launchd(running=True))
+    before = sorted(tmp_path.rglob("*"))
+
+    for look in (removal_inventory, files_to_remove):
+        with pytest.raises(ApplicationError) as raised:
+            look(paths, launchd, config, supply, tmp_path)
+        assert raised.value.code == "invalid_config"
+        assert str(paths.config_file) in raised.value.message
+        assert f"{variable} sets the folder" in raised.value.message
+        assert "sesame" not in raised.value.message
+        assert "(root contains unknown keys: api_key, theme)" in raised.value.message
+
+    assert sorted(tmp_path.rglob("*")) == before
+    assert paths.config_file.read_text() == content
+
+
+def test_removal_protects_models_and_client_files(tmp_path) -> None:
+    hub = tmp_path / "hub"
+    snapshot = hub / "models--a--b/snapshots" / ("1" * 40)
+    snapshot.mkdir(parents=True)
+    paths = resolve_paths(
+        home=tmp_path,
+        environment={
+            "MLXCTL_STATE_DIR": str(tmp_path / ".codex"),
+            "MLXCTL_LOG_DIR": str(hub / "models--a--b"),
+        },
+    )
+    paths.prepare()
+    OperationalStateStore(paths.state_db)
+    (paths.log_dir / "supervisor.log").write_text("x")
+    cached = CachedRevision("a/b", "a/b", "1" * 40, snapshot, 1, "", None)
+
+    inventory = removal_inventory(
+        paths,
+        cast(LaunchdAdapter, _Launchd(running=True)),
+        ConfigStore(paths.config_file, validate_config),
+        cast(
+            ModelSupply,
+            SimpleNamespace(inventory=lambda: CacheInventory((cached,), "", ())),
+        ),
+        tmp_path,
+    )
+
+    assert str(paths.state_db) not in inventory.product_owned_paths
+    assert str(paths.log_dir / "supervisor.log") not in inventory.product_owned_paths
+    reasons = {row.folder: row.reason for row in inventory.stays}
+    assert ".codex" in reasons[str(paths.state_dir)]
+    assert "models--a--b" in reasons[str(paths.log_dir)]

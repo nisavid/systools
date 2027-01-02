@@ -69,9 +69,14 @@ window than the service accepts. The complete resolved values remain visible
 and editable in the CLI and TUI review plan.
 
 mlxctl checks the Mac, renders an editable plan, and asks before changing
-anything. The built-in recommendation currently targets Macs with at least
-48 GiB of unified memory and 24 GiB of free disk. It installs the tested OptiQ
-runtime, pins
+anything. The plan shows each setting that setup adds or replaces, with its
+value before and after. If your configuration or trust grants change while setup
+runs, setup stops, says what changed, and keeps what it has installed.
+
+The built-in recommendation currently targets Macs with at least
+48 GiB of unified memory, and 24 GiB of free disk until its model is installed.
+After that, and for a model without a known minimum, setup does not check free
+disk, and the plan says so. Setup installs the tested OptiQ runtime, pins
 `mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit` to an exact revision, uses the
 model's `kv_config.json`, enables MTP, creates the `qwen36-optiq` service and
 route, starts it, and verifies a request.
@@ -347,6 +352,126 @@ Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
 
+### Guided setup that stopped
+
+Run the same `mlxctl setup` command again. Its plan shows the steps that are
+left, and it does not repeat a finished download. Every run starts the service
+if it is not running and sends a request through the Gateway before it reports
+that setup is complete.
+
+Earlier versions of mlxctl could not finish guided setup for a new user. They
+stopped with `The mutation plan changed or was not reviewed`, and every rerun
+stopped there too. If that happened to you, update mlxctl from your `systools`
+checkout and run setup again:
+
+```sh
+git pull
+uv tool install --reinstall ./tools/mlxctl
+mlxctl setup
+```
+
+Keep your configuration and state files: setup continues from them, and it
+restarts the Supervisor if it is running. Review the new plan before you confirm
+it. If you used options such as `--capacity` the first time, use them again.
+
+If setup stops and lists commands, run them in order, one at a time. For example,
+it lists `mlxctl model repair` when model files are missing, and
+`mlxctl supervisor stop` when nothing answers at the Gateway address. If it says
+that a Runtime Installation cannot be used, the next section explains the commands.
+
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
+keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+git pull
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
+```
+
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`. If guided setup sent you here, run
+`mlxctl setup` again instead, with the options you used before.
+
+## Remove mlxctl
+
+`mlxctl remove` shows its plan and asks you to confirm. It stops every service,
+unregisters the Supervisor, removes its client settings, and deletes its
+configuration, state, Runtime Installations, logs, and LaunchAgent file. That
+includes `config.toml`, even with adopted models or runtimes. Downloaded models
+stay in the shared Hugging Face cache. Adopted files elsewhere are never
+touched. Adopt them again after `mlxctl setup` to use them.
+
+```sh
+mlxctl remove
+```
+
+mlxctl deletes only its own recognized files and folders left empty
+(`Deletes`). Items left in its folders appear under `Stays` with reasons.
+Removal ends with a `Kept` list if one of these stays:
+
+- Client settings that no longer match what mlxctl set stay. `Kept` names each
+  setting, its file, and the earlier backup in
+  `~/.local/state/mlxctl/clients/`. A later `mlxctl setup` reuses that folder.
+  Otherwise, delete it when you no longer need the backup.
+- `~/Library/LaunchAgents/io.nisavid.mlxd.plist` stays unless mlxctl recorded
+  writing it and it is unchanged. When it stays, `Kept` gives the `rm` command.
+  macOS may register a kept file at login without starting `mlxd`.
+
+If an adopted model or runtime path is one of mlxctl's four folders
+(configuration, state, data, logs), is in one, or holds one, removal stops with
+`adopted_path` before changing anything. This applies even if that path is
+missing, such as on an unmounted volume. The message names the path and folder.
+To keep an adopted folder that is in an mlxctl folder, first move it out. Then,
+in every case, unregister it. For each service using it, run
+`mlxctl client remove` for its clients, then `mlxctl service remove`. Next, run
+`mlxctl model uninstall NAME` or `mlxctl runtime remove NAME`. Then run
+`mlxctl remove` again. It may delete what is still in that folder.
+
+If a service process does not stop, or mlxctl cannot tell if it is still the
+service, removal stops, names the service and PID, and keeps mlxctl's state.
+Check `ps -p PID`, stop it if it is the service, and run `mlxctl remove` again.
+If it is another program, restart the Mac first.
+
+See [the deployment contract](docs/deployment-contract.md#product-removal) for
+rare cases.
+
+Then run `uv tool uninstall mlxctl`.
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,
@@ -375,8 +500,18 @@ mode. Inference prompts and responses are never stored there.
 | Runtime Installations | `~/.local/share/mlxctl/runtimes/` | `MLXCTL_DATA_DIR` |
 | Private logs | `~/Library/Logs/mlxctl/` | `MLXCTL_LOG_DIR` |
 
-mlxctl creates owned directories with mode `0700`. Runtime and model content,
-state, logs, and client ownership evidence do not belong in Git.
+If you set one of these variables, or an `XDG_*_HOME` variable, use a full path
+that starts with `/`, because `mlxctl remove` refuses an empty value, a relative
+path, and a `~` that your shell did not expand.
+
+Give mlxctl folders of its own. It sets each of them to mode `0700`, also one that
+existed before. A shared log folder is a poor idea: mlxctl writes to
+`supervisor.log` and to a log named after each Inference Service, such as
+`coding.log`, and `mlxctl remove` deletes the files with those names, whoever made
+them.
+
+Runtime and model content, state, logs, and client ownership evidence do not
+belong in Git.
 
 For launchd and deployment-tool integration, see
 [`docs/deployment-contract.md`](docs/deployment-contract.md). For the resource

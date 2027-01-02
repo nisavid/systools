@@ -7,6 +7,7 @@ import pytest
 from mlxctl.application.setup import (
     CapacityProfile,
     ExactSetupSelection,
+    InstalledArtifacts,
     PlanExecutionError,
     RecommendedProfile,
     RemovalInventory,
@@ -194,6 +195,65 @@ class TestSetupV1:
         )
         assert expert.profile_name == "custom"
 
+    def test_disk_is_required_only_until_the_model_is_installed(
+        self, subtests: pytest.Subtests
+    ) -> None:
+        planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
+        short = SetupPreflight("darwin", "arm64", 48 * GIB, 24 * GIB - 1, True)
+        enough = replace(short, disk_free_bytes=24 * GIB)
+        exact = SetupRequest(
+            selection=replace(self.compact.selection, service_name="mine")
+        )
+
+        for request in (None, exact):
+            for artifacts in (
+                InstalledArtifacts(),
+                InstalledArtifacts(runtime=True),
+            ):
+                with (
+                    subtests.test(request=request, artifacts=artifacts),
+                    pytest.raises(ValueError, match="free disk"),
+                ):
+                    planner.plan(
+                        short,
+                        request,
+                        installed=lambda _selection, found=artifacts: found,
+                    )
+            with subtests.test(request=request, artifacts="enough disk"):
+                planner.plan(enough, request)
+            for artifacts, required, description in (
+                (InstalledArtifacts(model=True), None, "Not checked: the model is"),
+                (InstalledArtifacts(True, True), 0, "No more disk is needed"),
+            ):
+                with subtests.test(request=request, artifacts=artifacts):
+                    plan = planner.plan(
+                        short,
+                        request,
+                        installed=lambda _selection, found=artifacts: found,
+                    )
+                    assert plan.disk.required_bytes == required
+                    assert plan.disk.description.startswith(description)
+
+    def test_users_own_model_is_not_held_to_the_recommended_models_disk(self) -> None:
+        planner = SetupPlanner((replace(self.compact, minimum_disk_bytes=24 * GIB),))
+        short = SetupPreflight("darwin", "arm64", 48 * GIB, 4 * GIB, True)
+
+        defaults, _capacity = planner.defaults(short, None)
+        plan = planner.plan(
+            short,
+            SetupRequest(selection=replace(defaults, model_revision="7" * 40)),
+        )
+
+        assert plan.disk.minimum_bytes is None
+
+    def test_installed_artifacts_do_not_need_the_network(self) -> None:
+        plan = self.planner.plan(
+            SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, False),
+            installed=lambda _selection: InstalledArtifacts(True, True),
+        )
+
+        assert {step.state for step in plan.steps} == {StepState.READY}
+
     def test_service_identity_and_options_are_exact_immutable_plan_inputs(self) -> None:
         facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)
         options = {
@@ -343,13 +403,47 @@ class TestSetupV1:
         result = self.planner.apply(
             resumed,
             lambda step: executed.append(step.id) or SetupEvidence.complete(step),
-            evidence=(evidence,),
         )
 
         assert "model.install" not in executed
         assert executed[-1] == "verify.request"
         assert result.evidence[-1].step_id == "verify.request"
         assert result.complete
+
+    def test_returning_to_earlier_choices_runs_exactly_the_steps_shown_ready(
+        self,
+    ) -> None:
+        facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)
+        first = SetupRequest(selection=self.workstation.selection)
+        second = SetupRequest(
+            selection=replace(
+                self.workstation.selection,
+                service_options={"kv_config": "kv_config.json", "mtp": False},
+            )
+        )
+        saved: list[SetupEvidence] = []
+        runs: list[tuple[list[str], list[str]]] = []
+
+        for request in (first, second, first, first):
+            plan = self.planner.plan(facts, request, evidence=saved)
+            shown = [item.id for item in plan.steps if item.state is StepState.READY]
+            executed: list[str] = []
+            result = self.planner.apply(
+                plan,
+                lambda step, executed=executed: (
+                    executed.append(step.id) or SetupEvidence.complete(step)
+                ),
+                record=saved.append,
+            )
+            assert [item.step_id for item in result.evidence] == [
+                step.id for step in plan.steps
+            ]
+            runs.append((shown, executed))
+
+        always = ["service.start", "verify.request"]
+        changed = ["service.configure", *always]
+        assert [executed for _shown, executed in runs[1:]] == [changed, changed, always]
+        assert all(shown == executed for shown, executed in runs)
 
     def test_changed_supervisor_protocol_invalidates_old_activation_evidence(
         self,
@@ -371,7 +465,7 @@ class TestSetupV1:
         assert activation.state == StepState.READY
         assert activation.fingerprint != old_fingerprint
 
-    def test_apply_records_only_completed_steps_before_a_failure(self) -> None:
+    def test_step_that_fails_is_recorded_as_due(self) -> None:
         facts = SetupPreflight("darwin", "arm64", 64 * GIB, 200 * GIB, True)
         plan = self.planner.plan(facts)
         recorded: list[SetupEvidence] = []
@@ -385,11 +479,18 @@ class TestSetupV1:
             self.planner.apply(plan, execute, record=recorded.append)
 
         assert failure.value.step_id == "model.install"
-        assert [item.step_id for item in recorded] == [
-            "preflight",
-            "gateway.configure",
-            "supervisor.activate",
-            "runtime.install",
+        assert [(item.step_id, item.state) for item in recorded] == [
+            *(
+                (step_id, state)
+                for step_id in (
+                    "preflight",
+                    "gateway.configure",
+                    "supervisor.activate",
+                    "runtime.install",
+                )
+                for state in (StepState.READY, StepState.COMPLETE)
+            ),
+            ("model.install", StepState.READY),
         ]
 
     def test_offline_plan_exposes_evidence_and_blocks_missing_network_artifacts(

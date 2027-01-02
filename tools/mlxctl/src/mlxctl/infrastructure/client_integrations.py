@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -24,10 +24,12 @@ from mlxctl.application.config_schema import (
     ClientSettings,
     validate_hindsight_profile_name,
 )
+from mlxctl.application.setup import KeptItem
 from mlxctl.infrastructure.gateway_credential import read_gateway_token
 
 _HINDSIGHT_API_KEY = "HINDSIGHT_API_LLM_API_KEY"
 _REDACTED = "<redacted>"
+_RECORDS = "*.ownership.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1294,6 +1296,116 @@ def _load_toml(path: Path) -> TOMLDocument:
 def _parse_toml(raw: bytes) -> TOMLDocument:
     text = raw.decode()
     return tomlkit.parse(text) if text.strip() else tomlkit.document()
+
+
+def integration_name(file_name: str) -> str:
+    """Name the integration that a file in the ownership directory belongs to."""
+
+    return file_name.split(".")[0].split("-")[0]
+
+
+def record_name(file_name: str) -> str:
+    """Name the ownership record that a file in the ownership directory belongs to.
+
+    Codex has one record. Each Hindsight profile has its own.
+    """
+
+    if file_name.startswith("codex-model-catalog."):
+        return "codex"
+    return file_name.removesuffix(".ownership.json").removesuffix(".config.backup")
+
+
+def records_to_remove(
+    ownership_dir: Path, clients: Mapping[str, ClientSettings]
+) -> frozenset[str]:
+    """Name the records that removing the configured clients will work through.
+
+    Removing a client does nothing without its record. For Hindsight it uses only
+    the record of the profile that is configured now.
+    """
+
+    names = {
+        f"hindsight-{settings.profile}" if name == "hindsight" else name
+        for name, settings in clients.items()
+    }
+    return frozenset(
+        name for name in names if (ownership_dir / f"{name}.ownership.json").exists()
+    )
+
+
+def has_client_records(ownership_dir: Path, *, removing: Collection[str] = ()) -> bool:
+    """Say whether client settings are left that only these records can undo."""
+
+    return any(
+        record_name(record.name) not in removing
+        for record in ownership_dir.glob(_RECORDS)
+    )
+
+
+def kept_client_settings(
+    ownership_dir: Path, *, removing: Collection[str] = ()
+) -> tuple[KeptItem, ...]:
+    """List the settings that the ownership records still hold, without values.
+
+    Removing an integration leaves a setting, and its record, if the setting no
+    longer has the value that mlxctl set. An integration that was deleted from
+    the configuration is not removed at all. `removing` names records of integrations
+    that are still to be removed, so what they will leave is not known yet.
+    """
+
+    kept: list[KeptItem] = []
+    for record in sorted(ownership_dir.glob(_RECORDS)):
+        if record_name(record.name) in removing:
+            continue
+        name = integration_name(record.name)
+        try:
+            kept.extend(_kept_by_record(record, name))
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            ClientIntegrationConflict,
+        ):
+            kept.append(
+                KeptItem(
+                    f"{name.title()} ownership record",
+                    str(record),
+                    "mlxctl cannot read it.",
+                )
+            )
+    return tuple(kept)
+
+
+def _kept_by_record(record: Path, name: str) -> list[KeptItem]:
+    manifest = _load_manifest(record, name, False)
+    kept = [
+        KeptItem(
+            f"{name.title()} setting {'.'.join(item['path'])}",
+            str(manifest["config_path"]),
+            "mlxctl did not set it back: it changed after mlxctl set it, or its "
+            "client is no longer configured.",
+            str(manifest["backup_path"]),
+        )
+        for item in _owned_fields(manifest)
+    ]
+    catalog = manifest.get("catalog")
+    if isinstance(catalog, dict):
+        path = Path(str(catalog["path"]))
+        backup = str(catalog["backup_path"]) if catalog.get("existed") else None
+        try:
+            current, exists = _read(path)
+        except (OSError, ValueError):  # a link, for example
+            reason = "mlxctl cannot read it."
+        else:
+            written = {catalog.get("applied_digest"), catalog.get("before_digest")}
+            if not exists or _digest(current) in written:
+                return kept
+            reason = "It changed after mlxctl wrote it."
+        kept.append(
+            KeptItem(f"{name.title()} model catalog", str(path), reason, backup)
+        )
+    return kept
 
 
 def _load_manifest(path: Path, integration: str, optional: bool) -> dict[str, object]:
