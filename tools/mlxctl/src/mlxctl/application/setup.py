@@ -446,6 +446,34 @@ class KeptItem:
 
 
 @dataclass(frozen=True, slots=True)
+class OwnedPath:
+    """One file, or one whole Runtime Installation, that product removal deletes."""
+
+    path: str
+    bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class RemovedFolder:
+    """What product removal deletes in one folder, which goes only if then empty."""
+
+    folder: str
+    items: tuple[OwnedPath, ...]
+    folder_deleted: str = "only if empty"
+
+
+@dataclass(frozen=True, slots=True)
+class StayingItems:
+    """What product removal leaves in one folder for one reason."""
+
+    folder: str
+    count: int
+    names: tuple[str, ...]  # the first few
+    reason: str
+    note: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RemovalInventory:
     running_services: tuple[str, ...] = ()
     registered: bool = False

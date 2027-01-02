@@ -1,0 +1,662 @@
+"""What product removal deletes in mlxctl's folders, and what it leaves there."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sqlite3
+import tempfile
+import threading
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mlxctl.application.config_schema import validate_config
+from mlxctl.application.dispatch import ApplicationError
+from mlxctl.infrastructure import owned_files
+from mlxctl.infrastructure.config_store import ConfigStore
+from mlxctl.infrastructure.gateway_credential import GatewayCredential
+from mlxctl.infrastructure.owned_files import (
+    MODE_NOTE,
+    NO_MARKER,
+    UNRECOGNIZED,
+    OwnedFiles,
+    OwnedItem,
+    Step,
+)
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.system_adapters import (
+    RETAINED_LOG_FILES,
+    _RotatingLogWriter,
+)
+
+TOKEN = "a1" * 16
+
+
+@pytest.fixture
+def home() -> Iterator[Path]:
+    # A Unix socket path has to be short, which pytest's tmp_path is not.
+    with tempfile.TemporaryDirectory(prefix="mlxctl-") as directory:
+        yield Path(directory).resolve()
+
+
+@pytest.fixture
+def paths(home: Path) -> MlxctlPaths:
+    return separate(home)
+
+
+def separate(home: Path) -> MlxctlPaths:
+    return MlxctlPaths(home / "config", home / "state", home / "data", home / "logs")
+
+
+def install(paths: MlxctlPaths, name: str = "optiq-1") -> Path:
+    root = paths.runtime_dir / name
+    (root / "bin").mkdir(parents=True)
+    (root / "bin/python").write_text("runs")
+    (root / "bin/python3").symlink_to("python")
+    (root / ".mlxctl-runtime-owner.json").write_text(
+        json.dumps(
+            {
+                "installation_id": name,
+                "owner": "mlxctl",
+                "root": str(root.resolve()),
+                "schema_version": 1,
+            }
+        )
+    )
+    return root
+
+
+def unfinished(paths: MlxctlPaths, name: str = f".optiq-1.staging-{TOKEN}") -> Path:
+    stage = paths.runtime_dir / name
+    (stage / "bin").mkdir(parents=True)
+    return stage
+
+
+def fill(paths: MlxctlPaths) -> None:
+    """Let mlxctl's own code write its files, as in normal use."""
+
+    paths.prepare()
+    config = ConfigStore(paths.config_file, validate_config)
+    config.import_text("schema_version = 1\n")
+    config.import_text("schema_version = 1\n\n[gateway]\nport = 9\n")
+    OperationalStateStore(paths.state_db).put_snapshot(
+        {"kind": "test", "id": "x", "version": 1}
+    )
+    GatewayCredential(paths.gateway_credential).load_or_create()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(paths.control_socket))
+    (paths.log_dir / "supervisor.log").write_text("started\n")
+    writer = _RotatingLogWriter(
+        paths.log_dir / "coding.log",
+        max_bytes=4,
+        retained_files=RETAINED_LOG_FILES,
+        lock=threading.Lock(),
+    )
+    writer.write(b"x" * 30)
+    install(paths)
+    unfinished(paths)
+
+
+def owned(paths: MlxctlPaths, **options: Any) -> OwnedFiles:
+    return OwnedFiles(paths, services={"coding"}, **options)
+
+
+def remove(files: OwnedFiles) -> None:
+    for item in files.listing().items:
+        files.delete(item)
+    for folder in files.listing().folders:
+        files.delete_folder(folder)
+
+
+def stays(files: OwnedFiles) -> dict[str, tuple[str, tuple[str, ...]]]:
+    return {row.folder: (row.reason, row.names) for row in files.listing().stays}
+
+
+def names(files: OwnedFiles) -> set[str]:
+    return {item.path.name for item in files.listing().items}
+
+
+def test_everything_that_mlxctl_writes_goes(paths: MlxctlPaths, home: Path) -> None:
+    fill(paths)
+    files = owned(paths)
+    assert files.listing().stays == ()
+    assert {f"coding.log.{index}" for index in range(1, 4)} <= names(files)
+
+    remove(files)
+
+    assert list(home.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "config/.config.toml.abcd_123.tmp",
+        f"config/.config.toml.history/.{'a' * 64}.toml.abcd_123.tmp",
+        "state/.gateway.token.0123456789abcdef.tmp",
+        "state/clients/.codex.ownership.json.abcd_123.tmp",
+        "state/clients/.hindsight-my.profile.config.backup.abcd_123.tmp",
+    ],
+)
+def test_temporary_files_of_a_crash_go_without_being_reviewed(
+    paths: MlxctlPaths, home: Path, name: str
+) -> None:
+    fill(paths)
+    reviewed = owned(paths).listing().lasting()
+    (home / name).parent.mkdir(exist_ok=True)
+    (home / name).write_text("x")
+
+    files = owned(paths)
+
+    assert name.rsplit("/", 1)[-1] in names(files)
+    assert set(files.listing().lasting()) - set(reviewed) <= {
+        str(paths.state_dir / "clients")
+    }
+    remove(files)
+    assert list(home.iterdir()) == []
+
+
+NOT_OURS = [
+    "config/.DS_Store",
+    "config/config.toml~",
+    "config/.config.toml.history/notes.toml",
+    "state/state.sqlite3.bak",
+    "state/clients/notes.txt",
+    "data/models/weights.bin",
+    "data/runtimes/notes.txt",
+    "logs/other.log",
+    "logs/coding.log.4",
+    "logs/coding.log.old",
+    "logs/supervisor.log.1",
+]
+
+
+@pytest.mark.parametrize("name", NOT_OURS)
+def test_an_unlisted_entry_stays_and_keeps_its_folders(
+    paths: MlxctlPaths, home: Path, name: str
+) -> None:
+    fill(paths)
+    entry = home / name
+    entry.parent.mkdir(exist_ok=True)
+    entry.write_text("mine")
+    files = owned(paths)
+    top = entry if entry.parent.name != "models" else entry.parent
+    assert stays(files)[str(top.parent)] == (UNRECOGNIZED, (top.name,))
+
+    remove(files)
+
+    assert entry.read_text() == "mine"
+    left = {path for path in home.rglob("*")}
+    assert left == {entry, *(p for p in entry.parents if home in p.parents)}
+
+
+def test_staying_entries_are_counted_and_the_first_ones_named(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    for index in range(7):
+        (paths.log_dir / f"mine-{index}").write_text("x")
+
+    (row,) = owned(paths).listing().stays
+
+    assert (row.count, row.names) == (7, tuple(f"mine-{i}" for i in range(5)))
+    assert row.note == MODE_NOTE
+
+
+@pytest.mark.parametrize(
+    "name", ["config/config.toml.lock", "state/gateway.token", "logs/supervisor.log"]
+)
+@pytest.mark.parametrize("kind", ["link", "folder"])
+def test_a_link_or_folder_with_a_listed_name_stays(
+    paths: MlxctlPaths, home: Path, name: str, kind: str
+) -> None:
+    fill(paths)
+    target = home / "target"
+    target.write_text("mine")
+    (home / name).unlink()
+    if kind == "link":
+        (home / name).symlink_to(target)
+    else:
+        (home / name).mkdir()
+
+    remove(owned(paths))
+
+    assert os.path.lexists(home / name)
+    assert target.read_text() == "mine"
+
+
+@pytest.mark.parametrize("name", ["data/runtimes", "state/clients"])
+def test_an_inner_folder_that_is_a_link_is_not_entered(
+    paths: MlxctlPaths, home: Path, name: str
+) -> None:
+    fill(paths)
+    elsewhere = home / "elsewhere"
+    if (home / name).exists():
+        (home / name).rename(elsewhere)
+    else:
+        elsewhere.mkdir()
+        (elsewhere / ".codex.config.backup.abcd1234.tmp").write_text("x")
+    (home / name).symlink_to(elsewhere)
+    before = sorted(elsewhere.rglob("*"))
+
+    remove(owned(paths))
+
+    assert (home / name).is_symlink()
+    assert sorted(elsewhere.rglob("*")) == before
+
+
+def test_a_database_with_other_tables_stays_with_its_side_files(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    connection = sqlite3.connect(paths.state_db)
+    connection.execute("CREATE TABLE mine (x)")
+    connection.commit()
+    try:
+        files = owned(paths)
+        assert not {name for name in names(files) if "sqlite3" in name}
+        (row,) = files.listing().stays
+        assert "tables that mlxctl did not make" in row.reason
+    finally:
+        connection.close()
+    remove(files)
+    assert [path.name for path in paths.state_dir.iterdir()] == ["state.sqlite3"]
+
+
+def test_a_token_in_another_format_stays_and_is_not_shown(paths: MlxctlPaths) -> None:
+    fill(paths)
+    paths.gateway_credential.write_text("my own secret token, not from mlxctl\n")
+
+    remove(files := owned(paths))
+
+    assert paths.gateway_credential.exists()
+    assert "secret" not in str(files.listing())
+
+
+def test_a_configuration_of_another_program_stays(paths: MlxctlPaths) -> None:
+    fill(paths)
+    paths.config_file.write_text('theme = "dark"\n')
+
+    remove(owned(paths))
+
+    assert paths.config_file.read_text() == 'theme = "dark"\n'
+
+
+def test_logs_of_unknown_services_stay(paths: MlxctlPaths) -> None:
+    fill(paths)
+
+    remove(OwnedFiles(paths))
+
+    assert "coding.log" in {path.name for path in paths.log_dir.iterdir()}
+    assert not (paths.log_dir / "supervisor.log").exists()
+
+
+def test_a_log_that_rotates_does_not_change_what_was_reviewed(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    log = paths.log_dir / "coding.log"
+    log.write_text("x")
+    reviewed = owned(paths).listing().lasting()
+
+    log.replace(log.with_name("coding.log.1"))
+
+    assert owned(paths).listing().lasting() == reviewed
+
+
+def test_a_socket_that_still_answers_stays(paths: MlxctlPaths) -> None:
+    fill(paths)
+    paths.control_socket.unlink()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(paths.control_socket))
+        listener.listen()
+        assert "mlxd.sock" in names(owned(paths))  # the plan stops mlxd first
+        assert "mlxd.sock" not in names(owned(paths, stopped=True))
+
+
+@pytest.mark.parametrize("damage", ["missing", "not JSON", "another path", "link"])
+def test_an_installation_without_a_valid_marker_stays(
+    paths: MlxctlPaths, damage: str
+) -> None:
+    fill(paths)
+    root = install(paths, "mlx-lm-2")
+    marker = root / ".mlxctl-runtime-owner.json"
+    content = json.loads(marker.read_text())
+    marker.unlink()
+    if damage == "not JSON":
+        marker.write_text("{")
+    elif damage == "another path":
+        marker.write_text(json.dumps({**content, "root": "/elsewhere/mlx-lm-2"}))
+    elif damage == "link":
+        (paths.data_dir / "marker").write_text(json.dumps(content))
+        marker.symlink_to(paths.data_dir / "marker")
+    files = owned(paths)
+    assert stays(files)[str(paths.runtime_dir)] == (NO_MARKER, ("mlx-lm-2",))
+
+    remove(files)
+
+    assert (root / "bin/python").exists()
+    assert [path.name for path in paths.runtime_dir.iterdir()] == ["mlx-lm-2"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".optiq-1.staging-" + "a" * 31,
+        ".optiq-1.staging-" + "a" * 33,
+        ".optiq-1.staging-" + "A" * 32,
+        ".optiq-1.staging-" + "g" * 32,
+        "optiq-1.staging-" + "a" * 32,
+        "..staging-" + "a" * 32,
+        ".-optiq.staging-" + "a" * 32,
+        ".my optiq.staging-" + "a" * 32,
+        ".optiq-1.staging-" + "a" * 32 + "\n",
+    ],
+)
+def test_a_folder_named_almost_like_an_unfinished_install_stays(
+    paths: MlxctlPaths, name: str
+) -> None:
+    paths.prepare()
+    stage = unfinished(paths, name)
+
+    remove(owned(paths))
+
+    assert (stage / "bin").is_dir()
+
+
+def test_an_unfinished_install_is_part_of_the_review(paths: MlxctlPaths) -> None:
+    paths.prepare()
+    before = owned(paths).listing().lasting()
+    stage = unfinished(paths)
+
+    assert set(owned(paths).listing().lasting()) - set(before) == {str(stage)}
+
+
+def test_an_unfinished_install_must_be_a_real_folder(
+    paths: MlxctlPaths, home: Path
+) -> None:
+    paths.prepare()
+    (home / "elsewhere").mkdir()
+    (home / "elsewhere/mine").write_text("x")
+    link = paths.runtime_dir / f".optiq-1.staging-{TOKEN}"
+    link.symlink_to(home / "elsewhere")
+    file = paths.runtime_dir / f".optiq-2.staging-{TOKEN}"
+    file.write_text("x")
+
+    remove(owned(paths))
+
+    assert link.is_symlink()
+    assert file.exists()
+    assert (home / "elsewhere/mine").exists()
+
+
+@pytest.mark.parametrize("inside", ["optiq-1", f".optiq-1.staging-{TOKEN}"])
+def test_an_installation_that_holds_a_protected_path_stays_whole(
+    paths: MlxctlPaths, inside: str
+) -> None:
+    fill(paths)
+    cache = paths.runtime_dir / inside / "hub"
+    cache.mkdir()
+    before = sorted((paths.runtime_dir / inside).rglob("*"))
+    files = owned(paths, protected=[cache / "models--not-there-yet", cache])
+    assert str(cache) in stays(files)[str(paths.runtime_dir)][0]
+
+    remove(files)
+
+    assert sorted((paths.runtime_dir / inside).rglob("*")) == before
+
+
+def test_an_installation_that_holds_another_mlxctl_folder_stays(home: Path) -> None:
+    paths = MlxctlPaths(
+        home / "config", home / "state", home / "data", home / "data/runtimes/a/logs"
+    )
+    paths.prepare()
+    install(paths, "b")
+    (paths.log_dir / "mine.txt").write_text("x")
+    (paths.log_dir.parent / "mine.txt").write_text("x")
+
+    remove(owned(paths))
+
+    assert (paths.log_dir / "mine.txt").exists()
+    assert (paths.log_dir.parent / "mine.txt").exists()
+    assert not (paths.runtime_dir / "b").exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_files_inside_a_protected_folder_stay(home: Path, linked: bool) -> None:
+    codex = home / ".codex"
+    codex.mkdir()
+    state = codex
+    if linked:
+        (home / "link").symlink_to(codex)
+        state = home / "link/state"
+    paths = MlxctlPaths(home / "config", state, home / "data", home / "logs")
+    fill(paths)
+    files = owned(paths, protected=[codex])
+    assert f"It is in {codex}" in stays(files)[str(state)][0]
+
+    remove(files)
+
+    assert paths.state_db.exists()
+    assert paths.gateway_credential.exists()
+    assert not paths.config_dir.exists()
+
+
+def test_deleting_refuses_a_wrong_plan(paths: MlxctlPaths, home: Path) -> None:
+    fill(paths)
+    cache = paths.runtime_dir / "optiq-1/hub"
+    cache.mkdir()
+    other = home / "other/supervisor.log"
+    other.parent.mkdir()
+    other.write_text("x")
+    log = paths.log_dir / "supervisor.log"
+    files = owned(paths, protected=[cache, log])
+
+    for path, step in (
+        (cache, Step.LOGS),
+        (cache.parent, Step.RUNTIMES),
+        (log, Step.LOGS),
+        (other, Step.LOGS),
+    ):
+        with pytest.raises(ApplicationError) as raised:
+            files.delete(OwnedItem(path, step, path))
+        assert raised.value.code == "unsafe_path"
+        assert path.exists()
+
+    mine = paths.log_dir / "mine.txt"
+    mine.write_text("x")
+    assert files.delete(OwnedItem(mine, Step.LOGS, mine)) is False
+    assert mine.exists()
+
+
+def test_an_entry_replaced_after_the_listing_stays(
+    paths: MlxctlPaths, home: Path
+) -> None:
+    fill(paths)
+    files = owned(paths)
+    listed = files.listing().items
+    log = paths.log_dir / "supervisor.log"
+    log.unlink()
+    log.symlink_to(home / "elsewhere")
+    marker = paths.runtime_dir / "optiq-1/.mlxctl-runtime-owner.json"
+    marker.unlink()
+
+    left = [item.path for item in listed if not files.delete(item)]
+
+    assert left == [marker.parent, log]
+    assert log.is_symlink()
+    assert marker.parent.exists()
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_client_files_are_never_deleted_here(paths: MlxctlPaths, record: bool) -> None:
+    fill(paths)
+    clients = paths.state_dir / "clients"
+    clients.mkdir()
+    listed = [
+        "codex.config.backup",
+        "codex-model-catalog.json",
+        "codex-model-catalog.backup",
+        "hindsight-default.config.backup",
+    ]
+    if record:
+        listed += ["codex.ownership.json", ".codex.config.backup.abcd1234.tmp"]
+    for name in listed:
+        (clients / name).write_text("original")
+    files = owned(paths)
+    ((reason, _names),) = [
+        (row.reason, row.names)
+        for row in files.listing().stays
+        if row.folder == str(clients) and "codex.config.backup" in row.names
+    ]
+    assert reason == (
+        "It belongs to client settings that stay."
+        if record
+        else "No record says what it is for. It can be the only copy of a "
+        "client's original settings."
+    )
+
+    remove(files)
+
+    assert sorted(path.name for path in clients.iterdir()) == sorted(listed)
+    assert [path.name for path in paths.state_dir.iterdir()] == ["clients"]
+
+
+def test_client_files_that_an_earlier_step_removes_are_not_called_staying(
+    paths: MlxctlPaths,
+) -> None:
+    fill(paths)
+    clients = paths.state_dir / "clients"
+    clients.mkdir()
+    for name in ("codex.ownership.json", "codex.config.backup"):
+        (clients / name).write_text("x")
+
+    assert owned(paths, removing=["codex"]).listing().stays == ()
+    assert stays(owned(paths, removing=["hindsight"]))
+
+
+LAYOUTS = {
+    "separate": ("config", "state", "data", "logs"),
+    "all the same": ("one", "one", "one", "one"),
+    "inner first": ("one/a/b", "one/a", "one", "one/a/b/c"),
+    "outer first": ("one", "one/a", "one/a/b", "one/a/b/c"),
+    "in runtimes": ("one", "one/runtimes", "one", "one/runtimes"),
+    "in clients": ("one", "one", "two", "one/clients/logs"),
+    "not normalized": ("one", "two/../one", "link/one", "one/../one"),
+    "the home folder": (".", ".", ".", "."),
+}
+
+
+@pytest.mark.parametrize("records", [False, True])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_nothing_that_stays_is_deleted_in_any_layout(
+    home: Path, layout: str, records: bool
+) -> None:
+    for name in (".codex", ".hindsight", "hub", "one", "two"):
+        (home / name).mkdir()
+    (home / "link").symlink_to(home)
+    config, state, data, logs = (home / name for name in LAYOUTS[layout])
+    paths = MlxctlPaths(config, state, data, logs)
+    fill(paths)
+    clients = paths.state_dir / "clients"
+    clients.mkdir(exist_ok=True)
+    if records:
+        (clients / "codex.ownership.json").write_text("{}")
+    marked = paths.runtime_dir / "optiq-1"
+    trees = {path.resolve() for path in paths.runtime_dir.glob("*optiq-1*")}
+    folders = [
+        path
+        for path in sorted(home.rglob("*"))
+        if path.is_dir()
+        and not path.is_symlink()
+        and trees.isdisjoint((path, *path.parents))
+    ]
+    planted = []
+    for folder in (home, *folders):
+        planted.append(folder / "mine.txt")
+        planted[-1].write_text(str(folder))
+    protected = [home / name for name in (".codex", ".hindsight", "hub")]
+    files = owned(paths, protected=protected)
+    shown = files.listing()
+
+    remove(files)
+
+    for path in planted:
+        assert path.read_text() == str(path.parent)
+    for row in shown.stays:
+        for name in row.names:
+            assert os.path.lexists(Path(row.folder, name))
+    assert (clients / "codex.ownership.json").exists() is records
+    assert not marked.exists()
+    assert not paths.config_file.exists()
+    assert not paths.state_db.exists()
+    assert (paths.log_dir / "supervisor.log").exists() is (
+        records and layout == "in clients"
+    )
+
+
+def test_an_interrupted_deletion_can_be_finished(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill(paths)
+    (paths.runtime_dir / f".optiq-1.staging-{TOKEN}/bin").rmdir()
+    (paths.runtime_dir / f".optiq-1.staging-{TOKEN}").rmdir()
+
+    def fail(path: Path) -> None:
+        (path / ".mlxctl-runtime-owner.json").unlink()
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owned_files.shutil, "rmtree", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            remove(owned(paths))
+    (left,) = paths.runtime_dir.iterdir()
+    assert left.name != "optiq-1"  # so setup can install it again
+
+    remove(owned(paths))
+
+    assert not paths.data_dir.exists()
+
+
+def test_an_empty_folder_that_cannot_be_deleted_is_explained(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths.prepare()
+
+    def busy(_path: Path) -> None:
+        raise OSError(16, "Resource busy")
+
+    monkeypatch.setattr(Path, "rmdir", busy)
+
+    reason = owned(paths).delete_folder(paths.log_dir)
+
+    assert reason == "mlxctl could not delete the empty folder: Resource busy."
+
+
+@pytest.mark.parametrize("value", ["~/foo", "data", ""])
+def test_a_folder_that_is_not_a_full_path_is_refused(home: Path, value: str) -> None:
+    paths = MlxctlPaths(home / "config", home / "state", Path(value), home / "logs")
+
+    with pytest.raises(ApplicationError) as raised:
+        OwnedFiles(paths)
+
+    assert raised.value.code == "relative_path"
+
+
+def order(files: OwnedFiles) -> Sequence[str]:
+    return [item.path.name for item in files.listing().items]
+
+
+def test_configuration_goes_first_and_the_database_last(paths: MlxctlPaths) -> None:
+    fill(paths)
+
+    deleted = order(owned(paths))
+
+    assert deleted[0] == "config.toml"
+    assert deleted[-1] == "state.sqlite3"
+    assert deleted.index("optiq-1") < deleted.index("supervisor.log")
+    assert deleted.index("coding.log") < deleted.index("gateway.token")

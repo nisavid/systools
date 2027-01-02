@@ -1,0 +1,536 @@
+"""Tell what mlxctl made in its folders from everything else there.
+
+Any of the four folders can be shared with other programs, be the same as another
+one, or hold another one. So product removal deletes only names that mlxctl
+writes, and only where the content does not say otherwise. Every other entry
+stays, and a folder goes only once it is empty.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import re
+import shutil
+import stat
+from collections.abc import Callable, Collection, Iterable, Iterator
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from uuid import uuid4
+
+import tomlkit
+
+from mlxctl.application.config_schema import validate_config
+from mlxctl.application.dispatch import ApplicationError
+from mlxctl.application.setup import OwnedPath, RemovedFolder, StayingItems
+from mlxctl.infrastructure.client_integrations import (
+    has_client_records,
+    integration_name,
+)
+from mlxctl.infrastructure.host_integration import private_socket_ready
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.runtime_supply import SAFE_COMPONENT
+from mlxctl.infrastructure.state_store import unknown_tables
+from mlxctl.infrastructure.supply_ports import validate_managed_installation
+from mlxctl.infrastructure.system_adapters import RETAINED_LOG_FILES
+
+UNRECOGNIZED = "mlxctl does not recognize it."
+NO_MARKER = (
+    "mlxctl cannot tell that it made this folder: its ownership marker is missing or "
+    "does not match. An install that was cut off can leave one."
+)
+MODE_NOTE = (
+    "mlxctl set this folder to mode 0700 (only you can open it). It did not record "
+    "the earlier mode."
+)
+_SHOWN_NAMES = 5
+
+
+class Area(StrEnum):
+    """What mlxctl uses a folder for. One folder can serve several areas."""
+
+    CONFIG = "config"
+    HISTORY = "history"
+    STATE = "state"
+    CLIENTS = "clients"
+    DATA = "data"
+    RUNTIMES = "runtimes"
+    LOG = "log"
+
+
+class Step(StrEnum):
+    """When an item goes. Members are in order.
+
+    Configuration goes first, so that setup after an interruption does not find a
+    registered runtime without files. The database goes last, because its Service
+    Runs name the logs.
+    """
+
+    CONFIG = "config"
+    CONFIG_RECORDS = "config records"
+    RUNTIMES = "runtimes"
+    LOGS = "logs"
+    STATE = "state"
+    DATABASE_SIDE_FILES = "database side files"
+    DATABASE = "database"
+
+
+_STEPS = tuple(Step)
+Check = Callable[[Path], str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class OwnedItem:
+    """One entry that removal deletes, and the lasting item that the plan names.
+
+    Files that come and go, such as SQLite's side files, have no lasting item, so
+    they can change between the preview and the confirmation.
+    """
+
+    path: Path
+    step: Step
+    lasting: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Rule:
+    """A name that mlxctl writes in one area, and what shows that an entry is not."""
+
+    area: Area
+    name: re.Pattern[str]
+    step: Step
+    lasting: bool = False
+    kind: Callable[[int], bool] = stat.S_ISREG
+    check: Check | None = None
+    # The lasting item, where it has another name than the entry.
+    stands_for: str | None = None
+
+
+@dataclass(slots=True)
+class _Folder:
+    path: Path
+    areas: set[Area] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class Listing:
+    """What goes and what stays, as the folders are now."""
+
+    items: tuple[OwnedItem, ...]
+    folders: tuple[Path, ...]  # the innermost first
+    stays: tuple[StayingItems, ...]
+
+    def lasting(self) -> tuple[str, ...]:
+        """Name what the user reviews: lasting items, then folders."""
+
+        items = {str(item.lasting): None for item in self.items if item.lasting}
+        return (*items, *(str(folder) for folder in self.folders))
+
+    def removes(self, size: Callable[[Path], int]) -> tuple[RemovedFolder, ...]:
+        return tuple(
+            RemovedFolder(
+                str(folder),
+                tuple(
+                    OwnedPath(str(item.path), size(item.path))
+                    for item in self.items
+                    if item.path.parent == folder
+                ),
+            )
+            for folder in reversed(self.folders)
+        )
+
+
+def _config_problem(path: Path) -> str | None:
+    try:
+        validate_config(tomlkit.parse(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, KeyError):
+        return "It is not a valid mlxctl configuration."
+    return None
+
+
+def _database_problem(path: Path) -> str | None:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return "Its database is not a regular file."
+        unknown = unknown_tables(path)
+    except FileNotFoundError:
+        return "Its database is missing."
+    except Exception:  # noqa: BLE001 - whatever it is, it is not known to be ours
+        return "mlxctl cannot read it as its database."
+    return "The database has tables that mlxctl did not make." if unknown else None
+
+
+def _token_problem(path: Path) -> str | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            content = stream.read(64)
+    except OSError:
+        return "mlxctl cannot read it."
+    if re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", content) is None:
+        return "It does not have the format of a token that mlxctl writes."
+    return None
+
+
+def _installation_problem(path: Path) -> str | None:
+    try:
+        validate_managed_installation(path.name, path, _actual(path.parent))
+    except (OSError, ValueError):
+        return NO_MARKER
+    return None
+
+
+_TEMPORARY = r"[a-z0-9_]{8}\.tmp"  # from tempfile.mkstemp
+_CLIENT_FILE = (
+    r"(?:codex\.(?:ownership\.json|config\.backup)"
+    r"|codex-model-catalog\.(?:json|backup)"
+    r"|hindsight-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:ownership\.json|config\.backup))"
+)
+_INSTALLATION = SAFE_COMPONENT.pattern.removesuffix(r"\Z")
+_UNFINISHED = re.compile(rf"\.{_INSTALLATION}\.staging-[0-9a-f]{{32}}")
+_CLIENT_FILE_NAME = re.compile(_CLIENT_FILE)
+
+
+def _rule(area: Area, name: str, step: Step, **options) -> _Rule:
+    return _Rule(area, re.compile(name), step, **options)
+
+
+_RULES = (
+    _rule(
+        Area.CONFIG,
+        r"config\.toml",
+        Step.CONFIG,
+        lasting=True,
+        check=_config_problem,
+    ),
+    _rule(Area.CONFIG, r"config\.toml\.lock", Step.CONFIG_RECORDS),
+    _rule(
+        Area.CONFIG,
+        r"\.config\.toml\.journal\.jsonl",
+        Step.CONFIG_RECORDS,
+        lasting=True,
+    ),
+    _rule(Area.CONFIG, rf"\.config\.toml\.{_TEMPORARY}", Step.CONFIG_RECORDS),
+    _rule(Area.HISTORY, r"[0-9a-f]{64}\.toml", Step.CONFIG_RECORDS),
+    _rule(Area.HISTORY, rf"\.[0-9a-f]{{64}}\.toml\.{_TEMPORARY}", Step.CONFIG_RECORDS),
+    _rule(
+        Area.RUNTIMES,
+        _INSTALLATION,
+        Step.RUNTIMES,
+        lasting=True,
+        kind=stat.S_ISDIR,
+        check=_installation_problem,
+    ),
+    _rule(
+        Area.RUNTIMES,
+        _UNFINISHED.pattern,
+        Step.RUNTIMES,
+        lasting=True,
+        kind=stat.S_ISDIR,
+    ),
+    _rule(Area.LOG, r"supervisor\.log", Step.LOGS, lasting=True),
+    _rule(Area.STATE, r"mlxd\.sock", Step.STATE, kind=stat.S_ISSOCK),
+    _rule(
+        Area.STATE, r"gateway\.token", Step.STATE, lasting=True, check=_token_problem
+    ),
+    _rule(Area.STATE, r"\.gateway\.token\.[0-9a-f]{16}\.tmp", Step.STATE),
+    _rule(Area.CLIENTS, rf"\.{_CLIENT_FILE}\.{_TEMPORARY}", Step.STATE),
+    _rule(
+        Area.STATE,
+        r"state\.sqlite3-(?:wal|shm|journal)",
+        Step.DATABASE_SIDE_FILES,
+        check=lambda path: _database_problem(path.with_name("state.sqlite3")),
+    ),
+    _rule(
+        Area.STATE,
+        r"state\.sqlite3",
+        Step.DATABASE,
+        lasting=True,
+        check=_database_problem,
+    ),
+)
+
+# The folders that mlxctl makes inside its four folders.
+_INNER = (
+    (Area.CONFIG, ".config.toml.history", Area.HISTORY),
+    (Area.STATE, "clients", Area.CLIENTS),
+    (Area.DATA, "runtimes", Area.RUNTIMES),
+)
+
+
+def _service_rules(service: str) -> Iterator[_Rule]:
+    log = f"{service}.log"
+    yield _rule(Area.LOG, re.escape(log), Step.LOGS, lasting=True)
+    # A log can rotate between the preview and the confirmation, so a rotated file
+    # stands for its service's log.
+    yield _rule(
+        Area.LOG,
+        rf"{re.escape(log)}\.[1-{RETAINED_LOG_FILES}]",
+        Step.LOGS,
+        lasting=True,
+        stands_for=log,
+    )
+
+
+def _actual(path: Path) -> Path:
+    """Resolve links. Unlike `Path.resolve`, this never fails on a link loop."""
+
+    return Path(os.path.realpath(path))
+
+
+def _identities(path: Path) -> Iterator[object]:
+    """Yield what identifies a path: its name as written, and the file itself."""
+
+    yield os.path.abspath(path)
+    try:
+        status = path.stat()
+    except OSError:
+        return
+    yield status.st_dev, status.st_ino
+
+
+class Protection:
+    """Refuse to delete a protected path, anything in it, or anything around it.
+
+    Paths are compared as written, with links resolved, and by file identity, which
+    also covers a file system that ignores case.
+    """
+
+    def __init__(self, paths: Iterable[Path]) -> None:
+        self._protected: dict[object, Path] = {}
+        self._around: dict[object, Path] = {}
+        for path in paths:
+            for end in (path, _actual(path)):
+                for identity in _identities(end):
+                    self._protected[identity] = path
+                for parent in end.parents:
+                    for identity in _identities(parent):
+                        self._around[identity] = path
+
+    def refusal(self, target: Path) -> str | None:
+        """Say why a path must stay, or nothing if it is not protected."""
+
+        ends = (target, _actual(target))
+        for end in ends:
+            for holder in (end, *end.parents):
+                for identity in _identities(holder):
+                    if identity in self._protected:
+                        path = self._protected[identity]
+                        return f"It is in {path}, which mlxctl does not delete."
+        for end in ends:
+            for identity in _identities(end):
+                if identity in self._around:
+                    path = self._around[identity]
+                    return f"It holds {path}, which mlxctl does not delete."
+        return None
+
+
+class OwnedFiles:
+    """List and delete what mlxctl made in its four folders.
+
+    `services` names the services whose logs mlxctl wrote. `protected` holds paths
+    that stay even inside something that mlxctl made. `removing` names client
+    integrations that an earlier step still has to remove. `stopped` says that mlxd
+    is known to be gone.
+    """
+
+    def __init__(
+        self,
+        paths: MlxctlPaths,
+        *,
+        services: Collection[str] = (),
+        protected: Iterable[Path] = (),
+        removing: Collection[str] = (),
+        stopped: bool = False,
+    ) -> None:
+        paths.require_removable()
+        self._paths = paths
+        self._removing = removing
+        self._stopped = stopped
+        self._rules = (
+            *_RULES,
+            *(rule for name in sorted(services) for rule in _service_rules(name)),
+        )
+        clients = paths.state_dir / "clients"
+        self._has_records = has_client_records(clients, removing=removing)
+        self._protection = Protection(
+            (*protected, *((clients,) if self._has_records else ()))
+        )
+
+    def listing(self) -> Listing:
+        folders = self._folders()
+        stays: list[StayingItems] = []
+        staying: set[Path] = set()
+        items: list[OwnedItem] = []
+        innermost_first = sorted(
+            folders, key=lambda folder: len(folder.parts), reverse=True
+        )
+        for actual in innermost_first:
+            folder = folders[actual]
+            reasons: dict[str, list[str]] = {}
+            for name in sorted(os.listdir(folder.path)):
+                path = folder.path / name
+                found = self._judge(folder, path)
+                if isinstance(found, OwnedItem):
+                    items.append(found)
+                    continue
+                if not path.is_symlink() and (inner := _actual(path)) in folders:
+                    if inner not in staying:
+                        continue
+                    found = "Something in it stays."
+                if found is not None:
+                    reasons.setdefault(found, []).append(name)
+            if not reasons and (refusal := self._protection.refusal(folder.path)):
+                reasons[refusal] = []
+            if reasons:
+                staying.add(actual)
+                stays.extend(_rows(folder, reasons))
+        return Listing(
+            tuple(sorted(items, key=lambda item: _STEPS.index(item.step))),
+            tuple(folders[actual].path for actual in innermost_first),
+            tuple(stays),
+        )
+
+    def delete(self, item: OwnedItem) -> bool:
+        """Delete one item, or leave it if it is no longer what was listed."""
+
+        if refusal := self._refusal(item.path):
+            raise ApplicationError(
+                "unsafe_path", f"refusing to delete {item.path}: {refusal}"
+            )
+        folder = self._folders().get(_actual(item.path.parent))
+        if folder is None:
+            raise ApplicationError(
+                "unsafe_path",
+                f"refusing to delete {item.path}: it is not in an mlxctl folder",
+            )
+        if self._judge(folder, item.path) != item:
+            return False
+        if item.step is Step.RUNTIMES:
+            _delete_installation(item.path)
+        else:
+            item.path.unlink(missing_ok=True)
+        return True
+
+    def delete_folder(self, folder: Path) -> str | None:
+        """Delete an empty folder, or say why it stays although it is empty."""
+
+        if self._protection.refusal(folder):
+            return None  # the listing says why
+        try:
+            folder.rmdir()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                return None
+            return f"mlxctl could not delete the empty folder: {error.strerror}."
+        return None
+
+    def _folders(self) -> dict[Path, _Folder]:
+        """Map each distinct folder, with links resolved, to its areas."""
+
+        paths = self._paths
+        folders: dict[Path, _Folder] = {}
+
+        def add(path: Path, area: Area) -> None:
+            try:
+                status = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            # A link, or another user's folder, is an entry that stays.
+            if stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid():
+                folders.setdefault(_actual(path), _Folder(path)).areas.add(area)
+
+        roots = (
+            (Area.CONFIG, paths.config_dir),
+            (Area.STATE, paths.state_dir),
+            (Area.DATA, paths.data_dir),
+            (Area.LOG, paths.log_dir),
+        )
+        for area, path in roots:
+            add(path, area)
+        for area, path in roots:
+            for outer, name, inner in _INNER:
+                if outer is area:
+                    add(path / name, inner)
+        return folders
+
+    def _refusal(self, path: Path) -> str | None:
+        if refusal := self._protection.refusal(path):
+            return refusal
+        # An installation goes as a whole, which must not take a folder along that
+        # is emptied by name.
+        actual = _actual(path)
+        if any(folder.is_relative_to(actual) for folder in self._folders()):
+            return "One of mlxctl's own folders is in it."
+        return None
+
+    def _judge(self, folder: _Folder, path: Path) -> OwnedItem | str | None:
+        """Return an item that goes, why an entry stays, or nothing if it is gone."""
+
+        try:
+            status = path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(status.st_mode):
+            return "It is a link."
+        if status.st_uid != os.getuid():
+            return "Another user owns it."
+        if Area.CLIENTS in folder.areas and _CLIENT_FILE_NAME.fullmatch(path.name):
+            if integration_name(path.name) in self._removing:
+                return None
+            if self._has_records:
+                return "It belongs to client settings that stay."
+            return (
+                "No record says what it is for. It can be the only copy of a "
+                "client's original settings."
+            )
+        for rule in self._rules:
+            if (
+                rule.area not in folder.areas
+                or rule.name.fullmatch(path.name) is None
+                or not rule.kind(status.st_mode)
+            ):
+                continue
+            problem = self._refusal(path)
+            if problem is None and rule.check is not None:
+                problem = rule.check(path)
+            if problem is not None:
+                return problem
+            if (
+                rule.kind is stat.S_ISSOCK
+                and self._stopped
+                and private_socket_ready(path)
+            ):
+                return "mlxd still answers on it."
+            return OwnedItem(
+                path,
+                rule.step,
+                path.with_name(rule.stands_for or path.name) if rule.lasting else None,
+            )
+        return UNRECOGNIZED
+
+
+def _rows(folder: _Folder, reasons: dict[str, list[str]]) -> Iterator[StayingItems]:
+    # mlxctl does not set the mode of `clients/` if it was there before.
+    note = MODE_NOTE if folder.areas != {Area.CLIENTS} else None
+    for reason, names in reasons.items():
+        yield StayingItems(
+            str(folder.path), len(names), tuple(names[:_SHOWN_NAMES]), reason, note
+        )
+        note = None
+
+
+def _delete_installation(path: Path) -> None:
+    """Delete a whole installation so that a later run can finish the job.
+
+    It first gets the name of an unfinished install. A folder that lost its marker
+    halfway would stay for good under its own name, and keep setup from installing
+    the runtime again.
+    """
+
+    if _UNFINISHED.fullmatch(path.name) is None:
+        path = path.rename(path.with_name(f".{path.name}.staging-{uuid4().hex}"))
+    shutil.rmtree(path)
