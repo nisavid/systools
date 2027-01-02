@@ -772,10 +772,31 @@ class TestProductionComposition:
                 "folder": str(paths.log_dir),
                 "count": 1,
                 "names": ("coding.log",),
-                "reason": "It was not in the plan that you confirmed.",
+                "reason": "It was not in the plan that you confirmed, and a later "
+                "removal may not recognize this log. Delete it yourself if you do "
+                "not need it.",
                 "note": MODE_NOTE,
             }
         ]
+
+    def test_state_removal_says_how_to_delete_what_appeared_meanwhile(
+        self, tmp_path
+    ) -> None:
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths)
+        reviewed = files().listing().lasting()
+        (paths.runtime_dir / f".optiq-1.staging-{'0' * 32}").mkdir()
+
+        result = OwnedStateRemover(files, confirm_stopped=lambda: None).execute(
+            "state.remove", {"paths": reviewed, "confirmed": True}
+        )
+
+        rows = {row["folder"]: row["reason"] for row in cast(list, result["stays"])}
+        assert rows == {
+            str(paths.runtime_dir): "It was not in the plan that you confirmed. Run "
+            "`mlxctl remove` again to delete it.",
+        }
 
     def test_state_removal_reports_an_empty_folder_it_cannot_delete(
         self, tmp_path, monkeypatch

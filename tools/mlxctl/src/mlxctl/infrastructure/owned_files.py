@@ -47,6 +47,13 @@ MODE_NOTE = (
     "mlxctl set this folder to mode 0700 (only you can open it). It did not record "
     "the earlier mode."
 )
+_LATE = (
+    "It was not in the plan that you confirmed. Run `mlxctl remove` again to delete it."
+)
+_LATE_LOG = (
+    "It was not in the plan that you confirmed, and a later removal may not recognize "
+    "this log. Delete it yourself if you do not need it."
+)
 _SHOWN_NAMES = 5
 
 
@@ -461,7 +468,9 @@ class OwnedFiles:
                 reasons[refusal] = []
             if reasons:
                 staying.add(identity)
-                stays.extend(_rows(folder, reasons))
+                # mlxctl does not set the mode of `clients/` if it was there before.
+                note = MODE_NOTE if folder.areas != {Area.CLIENTS} else None
+                stays.extend(_rows(folder.path, reasons, note))
         return Listing(
             tuple(sorted(items, key=lambda item: _STEPS.index(item.step))),
             tuple(folder.path for _identity, folder in innermost_first),
@@ -534,25 +543,16 @@ class OwnedFiles:
         listing = self.listing()
         rows = list(listing.stays)
         for folder in reversed(listing.folders):
-            entries = [
-                item.path.name for item in listing.items if item.path.parent == folder
-            ]
+            reasons: dict[str, list[str]] = {}
+            for item in listing.items:
+                if item.path.parent == folder:
+                    # Only the configuration and the database name the services.
+                    reason = _LATE_LOG if item.step is Step.LOGS else _LATE
+                    reasons.setdefault(reason, []).append(item.path.name)
             known = any(row.folder == str(folder) for row in rows)
-            if entries:
-                reason = "It was not in the plan that you confirmed."
-            elif folder in failed and not known:
-                reason = failed[folder]
-            else:
-                continue
-            rows.append(
-                StayingItems(
-                    str(folder),
-                    len(entries),
-                    tuple(entries[:_SHOWN_NAMES]),
-                    reason,
-                    None if known else MODE_NOTE,
-                )
-            )
+            if not reasons and folder in failed and not known:
+                reasons[failed[folder]] = []
+            rows.extend(_rows(folder, reasons, None if known else MODE_NOTE))
         return tuple(rows)
 
     def _folders(self) -> dict[object, _Folder]:
@@ -668,12 +668,12 @@ class OwnedFiles:
         return None
 
 
-def _rows(folder: _Folder, reasons: dict[str, list[str]]) -> Iterator[StayingItems]:
-    # mlxctl does not set the mode of `clients/` if it was there before.
-    note = MODE_NOTE if folder.areas != {Area.CLIENTS} else None
+def _rows(
+    folder: Path, reasons: Mapping[str, list[str]], note: str | None
+) -> Iterator[StayingItems]:
     for reason, names in reasons.items():
         yield StayingItems(
-            str(folder.path), len(names), tuple(names[:_SHOWN_NAMES]), reason, note
+            str(folder), len(names), tuple(names[:_SHOWN_NAMES]), reason, note
         )
         note = None
 
