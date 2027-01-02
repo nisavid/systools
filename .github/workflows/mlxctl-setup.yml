@@ -2,7 +2,8 @@ name: mlxctl-setup
 
 # Runs guided setup on Apple silicon the way a user does: install mlxctl, set up
 # a small model, send a request, run setup again, and remove everything. Then set
-# up once more, kill the Supervisor, and remove everything again.
+# up once more, kill the Supervisor, and remove everything again. Last, set up in
+# a data folder that holds other files, and remove only what mlxctl made.
 on:
   push:
     branches: [nisavid/mlxctl-setup-mac-test]
@@ -43,7 +44,7 @@ jobs:
           unset UV_PYTHON_INSTALL_DIR
           uv tool install ./tools/mlxctl 2>&1 | tee "$RESULTS/install.log"
           mlxctl --help | tee -a "$RESULTS/install.log"
-      - name: Set up, send a request, set up again, and remove, also without mlxd
+      - name: Set up, send a request, set up again, and remove, also without mlxd and from a shared folder
         timeout-minutes: 65
         env:
           RUNTIME: ${{ matrix.runtime }}

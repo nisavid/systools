@@ -3,8 +3,10 @@
 It sets up a small model with the installed `mlxctl`, sends one request through
 the Gateway, runs setup again, and removes mlxctl's state. On a GitHub-hosted
 runner it then sets up once more, kills the Supervisor, and removes everything
-again, so that removal has to stop the model process itself. Every part runs even
-if an earlier one failed, and the exit status is 1 if any check failed.
+again, so that removal has to stop the model process itself. Last, it sets up with
+a data folder that holds other files and an install that was cut off, and checks
+that removal deletes the second and leaves the first as they were. Every part runs
+even if an earlier one failed, and the exit status is 1 if any check failed.
 
 It changes the current user's mlxctl installation, so run it on a spare Mac:
 
@@ -23,8 +25,10 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -63,6 +67,23 @@ STOP_SECONDS = 30
 SETTLE_SECONDS = 15
 DAEMON_ARGUMENTS = "-m mlxctl.entrypoints daemon"
 SEEN_TOKENS: set[str] = set()
+# What setup fills for every program of this user. Removal leaves these alone.
+SHARED_CACHES = (".cache/uv", ".local/share/uv", ".cache/huggingface")
+# The runner's own folders, and a large one that nothing here writes to.
+NOT_COMPARED = ("work", "actions-runner", "hostedtoolcache", "Library/Android")
+# Folders of the system that mlxctl creates its own in, if they are missing.
+COMMON_FOLDERS = {
+    ".config",
+    ".local/share",
+    ".local/state",
+    "Library/LaunchAgents",
+    "Library/Logs",
+}
+# macOS writes to ~/Library and the temporary folder all the time, so there only
+# names like these count.
+SETUP_NAMES = re.compile(
+    r"mlx|uv|optiq|python|hugging|hf[-_]|pip|nisavid", re.IGNORECASE
+)
 
 
 @dataclass
@@ -87,6 +108,8 @@ class Report:
     title: str
     checks: list[tuple[str, bool, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # The files of this user before the first setup.
+    before: set[str] = field(default_factory=set)
 
     def check(self, name: str, passed: bool, detail: str) -> bool:
         self.checks.append((name, passed, detail))
@@ -516,12 +539,85 @@ def kill_supervisor(report: Report, service: dict) -> bool:
     return killed and survived and restarted is None
 
 
+def user_files() -> set[str]:
+    """Return every file, link and empty folder in this user's home folder.
+
+    Entries directly in the temporary folder are included with their full path.
+    """
+
+    top = home()
+    found = {str(path) for path in Path(tempfile.gettempdir()).iterdir()}
+    for folder, folders, files in os.walk(top):
+        here = Path(folder).relative_to(top)
+        links = [name for name in folders if (top / here / name).is_symlink()]
+        if not folders and not files:
+            found.add(str(here))
+        found.update(str(here / name) for name in (*files, *links))
+        folders[:] = [name for name in folders if str(here / name) not in NOT_COMPARED]
+    return found
+
+
+def check_leftovers(report: Report, suffix: str, *, apart_from: str = "") -> None:
+    """Compare this user's files with those from before the first setup."""
+
+    shared: dict[str, int] = {}
+    left, unrelated = [], []
+    for name in sorted(user_files() - report.before - COMMON_FOLDERS):
+        cache = next(
+            (item for item in SHARED_CACHES if f"{name}/".startswith(f"{item}/")), None
+        )
+        if cache is not None:
+            shared[cache] = shared.get(cache, 0) + 1
+        elif apart_from and f"{name}/".startswith(f"{apart_from}/"):
+            continue
+        elif name.startswith(("/", "Library/")) and not SETUP_NAMES.search(name):
+            unrelated.append(name)
+        else:
+            left.append(name)
+    report.check(
+        f"Setup left nothing else behind{suffix}",
+        not left,
+        f"{len(left)} new: {', '.join(left[:10])}" if left else "no other new files",
+    )
+    caches = ", ".join(f"~/{name} ({count} files)" for name, count in shared.items())
+    report.note(f"New in shared caches{suffix}: {caches or 'nothing'}")
+    if unrelated:
+        report.note(
+            f"New files of macOS or other programs{suffix}, {len(unrelated)}: "
+            f"{', '.join(unrelated[:10])}"
+        )
+
+
+def describe_tree(top: Path) -> dict[str, str]:
+    """Describe every entry in a folder by its type, mode, time, and content."""
+
+    tree = {}
+    for path in sorted(top.rglob("*")):
+        status = path.lstat()
+        mode = f"{stat.filemode(status.st_mode)}"
+        if path.is_symlink():
+            entry = f"{mode} -> {path.readlink()}"
+        elif path.is_dir():
+            entry = mode
+        else:
+            entry = f"{mode} {status.st_mtime_ns} {digest(path)}"
+        tree[str(path.relative_to(top))] = entry
+    return tree
+
+
 def remove(
-    report: Report, service: dict, *, orphaned: bool = False, suffix: str = ""
-) -> None:
+    report: Report,
+    service: dict,
+    *,
+    orphaned: bool = False,
+    suffix: str = "",
+    shared_data: Path | None = None,
+) -> dict:
     """Remove mlxctl's state, and look at the Mac without running mlxctl again.
 
     `orphaned` says that no Supervisor is left to stop the model process.
+    `shared_data` is a data folder that also holds other files. Return the result
+    of the removal, if it was asked for as JSON.
     """
 
     plist = home() / f"Library/LaunchAgents/{LABEL}.plist"
@@ -541,6 +637,24 @@ def remove(
         passed,
         result.outcome if passed else failure(result),
     )
+    resource = as_json(result).get("resource")
+    resource = resource if isinstance(resource, dict) else {}
+    if shared_data is None:
+        if suffix:
+            said = {key: resource.get(key) for key in ("stays", "kept")}
+            nothing = said["stays"] == [] and not said["kept"]
+        else:
+            said = [
+                line
+                for line in result.stdout.splitlines()
+                if line in {"Stays:", "Kept:"}
+            ]
+            nothing = not said
+        report.check(
+            f"Removal says that nothing stays{suffix}",
+            passed and nothing,
+            f"reported: {json.dumps(said)}",
+        )
     if orphaned:
         stopped: object = as_json(result)
         for key in ("resource", "results", "service.stop", SERVICE):
@@ -583,7 +697,12 @@ def remove(
         detail,
     )
     owned = (".config", ".local/state", ".local/share", "Library/Logs")
-    left = [f"~/{name}/mlxctl" for name in owned if (home() / name / "mlxctl").exists()]
+    left = []
+    for name in owned:
+        folder = home() / name / "mlxctl"
+        if os.path.lexists(folder):
+            inside = [str(path.relative_to(folder)) for path in folder.rglob("*")]
+            left.append(f"~/{name}/mlxctl with {inside[:5] or 'nothing in it'}")
     report.check(
         f"Removal deletes mlxctl's folders{suffix}",
         not left,
@@ -601,6 +720,9 @@ def remove(
     report.note(
         f"Models kept in the Hugging Face cache{suffix}: {', '.join(kept) or 'none'}"
     )
+    shared = str(shared_data.relative_to(home())) if shared_data else ""
+    check_leftovers(report, suffix, apart_from=shared)
+    return resource
 
 
 def remove_without_supervisor(report: Report, arguments: list[str]) -> None:
@@ -618,6 +740,115 @@ def remove_without_supervisor(report: Report, arguments: list[str]) -> None:
     )
 
 
+def fill_shared_folder(shared: Path) -> dict[str, str]:
+    """Put other files in a data folder, also where mlxctl keeps its runtimes."""
+
+    files = {
+        "notes.txt": b"Not mlxctl's.\n",
+        ".settings": b"",
+        "photos/2026/picture.raw": os.urandom(300_000),
+        "runtimes/other-tool/bin/tool": b"#!/bin/sh\nexit 0\n",
+        "runtimes/other-tool/pyvenv.cfg": b"home = /usr/bin\n",
+        # Almost the name of an install that was cut off.
+        "runtimes/.other-tool.staging-notes/plan.txt": b"Keep this.\n",
+    }
+    for name, content in files.items():
+        path = shared / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    (shared / "runtimes/other-tool/bin/tool").chmod(0o755)
+    (shared / "latest").symlink_to("photos/2026")
+    return describe_tree(shared)
+
+
+def remove_from_shared_folder(
+    report: Report, runtime: str, arguments: list[str]
+) -> None:
+    """Set up in a folder with other files, and remove only what mlxctl made."""
+
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        report.note("Not on a GitHub-hosted runner, so no shared folder is tried.")
+        return
+    suffix = " from a shared data folder"
+    shared = home() / "shared-data"
+    others = fill_shared_folder(shared)
+
+    # Leave what an interrupted install leaves: the environment that mlxctl's own
+    # uv command makes, whose Python is a link out of the folder.
+    bundles = json.loads(BUNDLES.read_text())["bundles"]
+    (bundle,) = [item for item in bundles if item["runtime"] == runtime]
+    name = bundle["bundle_id"]
+    unfinished = shared / "runtimes" / f".{name}.staging-{os.urandom(16).hex()}"
+    made = run(
+        ["uv", "venv", "--relocatable", "--python", bundle["python"], str(unfinished)],
+        timeout=300,
+    )
+    base_python = (unfinished / "bin/python").resolve()
+    python_before = digest(base_python)
+    report.check(
+        "An install that was cut off is in place",
+        made.status == 0
+        and not base_python.is_relative_to(shared)
+        and python_before != "missing",
+        f"{unfinished.name}, {made.outcome}; its Python is {base_python}",
+    )
+
+    # mlxd installs runtimes, and launchd starts it without this environment.
+    variable = "MLXCTL_DATA_DIR"
+    os.environ[variable] = str(shared)
+    told = run(["launchctl", "setenv", variable, str(shared)])
+    report.note(f"launchctl setenv {variable}: {told.outcome}")
+    try:
+        confirm_setup(
+            report, arguments, name="Setup in a shared data folder", log="setup-4.log"
+        )
+        service = service_run(report.results, "status.log")
+        installed = shared / "runtimes" / name
+        report.check(
+            "Setup installs the runtime in the shared folder, beside the unfinished one",
+            installed.is_dir() and unfinished.is_dir(),
+            f"in runtimes/: {', '.join(sorted(os.listdir(shared / 'runtimes')))}",
+        )
+        keep_product_files(report.results, "mlxctl-files-shared")
+        resource = remove(report, service, suffix=suffix, shared_data=shared)
+    finally:
+        run(["launchctl", "unsetenv", variable])
+        del os.environ[variable]
+
+    report.check(
+        "Removal deletes the install that was cut off, and not the Python it links to",
+        not os.path.lexists(unfinished) and digest(base_python) == python_before,
+        f"{unfinished.name}: {'left' if os.path.lexists(unfinished) else 'gone'}; "
+        f"base Python sha256 {python_before[:12]} before, "
+        f"{digest(base_python)[:12]} after",
+    )
+    after = describe_tree(shared)
+    # mlxctl sets this folder to mode 0700, and its documentation says so.
+    changed = sorted(
+        path
+        for path in others.keys() | after.keys()
+        if path != "runtimes" and others.get(path) != after.get(path)
+    )
+    report.check(
+        "Removal leaves every other file as it was",
+        not changed and "runtimes" in after,
+        f"{len(others)} entries before, {len(after)} after; "
+        f"different: {', '.join(changed[:10]) or 'none'}",
+    )
+    said: dict[str, set[str]] = {}
+    for row in resource.get("stays") or ():
+        said.setdefault(row["folder"], set()).update(row["names"])
+    expected = {
+        str(folder): set(os.listdir(folder)) for folder in (shared, shared / "runtimes")
+    }
+    report.check(
+        "Removal names what stays in the shared folder",
+        said == expected,
+        "; ".join(f"{key}: {', '.join(sorted(names))}" for key, names in said.items())
+        or "nothing named",
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", choices=sorted(MODELS))
@@ -629,6 +860,7 @@ def main() -> int:
     report = Report(results, f"Guided setup with {chosen.runtime}")
     report.note(f"Model: {repository} at {revision}")
     describe_mac(report)
+    report.before = user_files()
 
     arguments = setup_arguments(chosen.runtime)
     finished = confirm_setup(report, arguments, log="setup-1.log")
@@ -637,6 +869,7 @@ def main() -> int:
     keep_product_files(results, "mlxctl-files")
     remove(report, service)
     remove_without_supervisor(report, arguments)
+    remove_from_shared_folder(report, chosen.runtime, arguments)
     return 0 if all(passed for _, passed, _ in report.checks) else 1
 
 
