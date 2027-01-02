@@ -1,7 +1,9 @@
 """Run guided setup on a Mac as a user does, and record what happens.
 
 It sets up a small model with the installed `mlxctl`, sends one request through
-the Gateway, runs setup again, and removes mlxctl's state. Every part runs even
+the Gateway, runs setup again, and removes mlxctl's state. On a GitHub-hosted
+runner it then sets up once more, kills the Supervisor, and removes everything
+again, so that removal has to stop the model process itself. Every part runs even
 if an earlier one failed, and the exit status is 1 if any check failed.
 
 It changes the current user's mlxctl installation, so run it on a spare Mac:
@@ -56,6 +58,10 @@ ALWAYS_RUN = ["service.start", "verify.request"]
 SETUP_QUESTION = "Reply with a short greeting."
 QUESTION = "What is the capital of France? Answer in one word."
 STOP_SECONDS = 30
+# How long to watch for a restart by launchd, or for the model process to follow
+# the killed Supervisor.
+SETTLE_SECONDS = 15
+DAEMON_ARGUMENTS = "-m mlxctl.entrypoints daemon"
 SEEN_TOKENS: set[str] = set()
 
 
@@ -300,10 +306,62 @@ def is_running(pid: object) -> bool:
     return run(["ps", "-p", str(pid), "-o", "pid="]).status == 0
 
 
-def is_listening() -> bool:
+def is_listening(port: object = PORT) -> bool:
+    if not isinstance(port, int):
+        return False
     with socket.socket() as client:
         client.settimeout(2)
-        return client.connect_ex((HOST, PORT)) == 0
+        return client.connect_ex((HOST, port)) == 0
+
+
+@dataclass(frozen=True)
+class Process:
+    """One process as `ps` shows it. The start time tells a reused ID apart."""
+
+    pid: int
+    uid: int
+    parent: int
+    started: str
+    command: str
+
+
+def find_process(pid: object) -> Process | None:
+    if not isinstance(pid, int):
+        return None
+    columns = ("uid=", "ppid=", "lstart=", "command=")
+    options = [part for column in columns for part in ("-o", column)]
+    shown = run(["ps", "-ww", "-p", str(pid), *options])
+    fields = shown.stdout.split(None, 7)
+    if shown.status != 0 or len(fields) != 8:
+        return None
+    uid, parent, *started, command = fields
+    return Process(pid, int(uid), int(parent), " ".join(started), command.strip())
+
+
+def describe_process(process: Process | None) -> str:
+    if process is None:
+        return "no such process"
+    return without_token(
+        f"pid {process.pid}, parent {process.parent}, started {process.started}: "
+        f"{process.command[:300]}"
+    )
+
+
+def launchd_job(results: Path, moment: str) -> tuple[int | None, str]:
+    """Return the Supervisor's process ID in launchd, and how the job stands."""
+
+    shown = run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"])
+    with (results / "launchctl.log").open("a") as stream:
+        stream.write(without_token(f"--- {moment} ---\n{shown.stdout}{shown.stderr}\n"))
+    if shown.status != 0:
+        return None, f"not registered (exit status {shown.status})"
+    facts = re.findall(
+        r"^\t(state|pid|runs|last exit code|last terminating signal) = (.+?)\s*$",
+        shown.stdout,
+        re.MULTILINE,
+    )
+    pid = next((int(value) for key, value in facts if key == "pid"), None)
+    return pid, ", ".join(f"{key} = {value}" for key, value in facts)
 
 
 def describe_mac(report: Report) -> None:
@@ -320,15 +378,15 @@ def describe_mac(report: Report) -> None:
     (report.results / "memory.txt").write_text(memory)
 
 
-def first_setup(report: Report, arguments: list[str]) -> bool:
+def confirm_setup(
+    report: Report, arguments: list[str], *, name: str = "First setup", log: str
+) -> bool:
     """Review the plan at the prompt and confirm it, as a user does."""
 
-    result = mlxctl(
-        report.results, "setup-1.log", *arguments, answer="y\n", timeout=15 * 60
-    )
+    result = mlxctl(report.results, log, *arguments, answer="y\n", timeout=15 * 60)
     finished = result.status == 0
     report.check(
-        "First setup finishes",
+        f"{name} finishes",
         finished,
         result.outcome if finished else failure(result),
     )
@@ -394,12 +452,12 @@ def second_setup(report: Report, arguments: list[str], finished: bool) -> dict:
     return after
 
 
-def keep_product_files(results: Path) -> None:
+def keep_product_files(results: Path, folder: str) -> None:
     """Copy mlxctl's logs and configuration, which removal deletes."""
 
     sources = sorted((home() / "Library/Logs/mlxctl").glob("*.log*"))
     sources.append(home() / ".config/mlxctl/config.toml")
-    target = results / "mlxctl-files"
+    target = results / folder
     target.mkdir(exist_ok=True)
     for source in sources:
         if source.is_file():
@@ -407,50 +465,156 @@ def keep_product_files(results: Path) -> None:
             (target / source.name).write_text(without_token(text))
 
 
-def remove(report: Report, service: dict) -> None:
-    """Remove mlxctl's state, and look at the Mac without running mlxctl again."""
+def kill_supervisor(report: Report, service: dict) -> bool:
+    """Kill only mlxd. Return whether removal is left to stop the model itself."""
 
+    results = report.results
+    model = find_process(service.get("pid"))
+    report.note(f"Model process before the kill: {describe_process(model)}")
+    pid, job = launchd_job(results, "before the kill")
+    supervisor = find_process(pid)
+    verified = (
+        supervisor is not None
+        and supervisor.uid == os.getuid()
+        and supervisor.command.endswith(DAEMON_ARGUMENTS)
+    )
+    if supervisor is None or not verified:
+        report.check(
+            "The Supervisor is killed",
+            False,
+            f"not sent: launchd says {job}; {describe_process(supervisor)}",
+        )
+        return False
+    os.kill(supervisor.pid, signal.SIGKILL)
+    report.note(f"Sent SIGKILL to the Supervisor: {describe_process(supervisor)}")
+
+    # Watch the whole time, because launchd can delay a restart.
+    time.sleep(SETTLE_SECONDS)
+    now = find_process(supervisor.pid)
+    killed = now is None or now.started != supervisor.started
+    restarted, job = launchd_job(results, "after the kill")
+    report.check(
+        "The Supervisor is killed",
+        killed,
+        f"{SETTLE_SECONDS} s later, {describe_process(now)}; launchd says {job}",
+    )
+    if killed:
+        report.note(
+            f"launchd restarted the Supervisor as pid {restarted}, so it may stop "
+            "the model during removal"
+            if restarted is not None
+            else "launchd did not restart the Supervisor"
+        )
+    left = find_process(service.get("pid"))
+    survived = model is not None and left is not None and left.started == model.started
+    report.check(
+        "The model process outlives the killed Supervisor",
+        survived,
+        describe_process(left)
+        + ("" if survived else "; removal has no surviving model process to stop"),
+    )
+    return killed and survived and restarted is None
+
+
+def remove(
+    report: Report, service: dict, *, orphaned: bool = False, suffix: str = ""
+) -> None:
+    """Remove mlxctl's state, and look at the Mac without running mlxctl again.
+
+    `orphaned` says that no Supervisor is left to stop the model process.
+    """
+
+    plist = home() / f"Library/LaunchAgents/{LABEL}.plist"
+    plist_before = digest(plist)
+    pid, upstream = service.get("pid"), service.get("upstream_port")
+    if suffix:
+        # The plan was confirmed at the prompt the first time. Now keep the result.
+        options, answer = ("--yes", "--json"), None
+    else:
+        options, answer = (), "y\n"
     result = mlxctl(
-        report.results, "remove.log", "remove", answer="y\n", timeout=3 * 60
+        report.results, "remove.log", "remove", *options, answer=answer, timeout=3 * 60
     )
     passed = result.status == 0
     report.check(
-        "Removal finishes", passed, result.outcome if passed else failure(result)
+        f"Removal finishes{suffix}",
+        passed,
+        result.outcome if passed else failure(result),
     )
+    if orphaned:
+        stopped: object = as_json(result)
+        for key in ("resource", "results", "service.stop", SERVICE):
+            stopped = stopped.get(key) if isinstance(stopped, dict) else None
+        report.check(
+            "Removal itself stops the surviving model process",
+            isinstance(stopped, dict) and stopped.get("already_stopped") is False,
+            f"result of the service.stop step: {json.dumps(stopped)}",
+        )
 
     # The processes may take a moment to exit after the command returns.
-    pid = service.get("pid")
     waiting = time.monotonic()
-    while (is_running(pid) or is_listening()) and (
+    while (is_running(pid) or is_listening() or is_listening(upstream)) and (
         time.monotonic() - waiting < STOP_SECONDS
     ):
         time.sleep(1)
     waited = time.monotonic() - waiting
     supervisor = run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"])
     report.check(
-        "Removal unregisters the Supervisor",
+        f"Removal unregisters the Supervisor{suffix}",
         supervisor.status not in {0, None},
         f"launchctl print: exit status {supervisor.status}",
     )
-    model_runs, gateway_runs = is_running(pid), is_listening()
-    report.check(
-        "Removal stops the model and the Gateway",
-        not model_runs and not gateway_runs,
+    known = isinstance(pid, int) and isinstance(upstream, int)
+    model_runs = is_running(pid)
+    gateway_open, upstream_open = is_listening(), is_listening(upstream)
+    detail = (
         f"{waited:.0f} s after removal, model process {pid}: "
         f"{'running' if model_runs else 'not running'}; "
-        f"port {PORT}: {'open' if gateway_runs else 'closed'}",
+        f"Gateway port {PORT}: {'open' if gateway_open else 'closed'}; "
+        f"model port {upstream}: {'open' if upstream_open else 'closed'}"
+    )
+    if not known:
+        detail += "; the model's process ID or port was not recorded before removal"
+    if model_runs:
+        detail += f"; {describe_process(find_process(pid))}"
+    report.check(
+        f"Removal stops the model and the Gateway{suffix}",
+        known and not model_runs and not gateway_open and not upstream_open,
+        detail,
     )
     owned = (".config", ".local/state", ".local/share", "Library/Logs")
     left = [f"~/{name}/mlxctl" for name in owned if (home() / name / "mlxctl").exists()]
     report.check(
-        "Removal deletes mlxctl's folders", not left, ", ".join(left) or "none are left"
+        f"Removal deletes mlxctl's folders{suffix}",
+        not left,
+        ", ".join(left) or "none are left",
     )
-    plist = home() / f"Library/LaunchAgents/{LABEL}.plist"
+    plist_left = os.path.lexists(plist)
+    report.check(
+        f"Removal deletes the LaunchAgent file{suffix}",
+        plist_before != "missing" and not plist_left,
+        f"sha256 {plist_before[:12]} before, "
+        f"{digest(plist)[:12] if plist_left else 'absent'} after",
+    )
     models = home() / ".cache/huggingface/hub"
     kept = [path.name for path in models.glob("models--*")]
     report.note(
-        f"After removal: LaunchAgent file {'present' if plist.exists() else 'absent'}; "
-        f"models kept in the Hugging Face cache: {', '.join(kept) or 'none'}"
+        f"Models kept in the Hugging Face cache{suffix}: {', '.join(kept) or 'none'}"
+    )
+
+
+def remove_without_supervisor(report: Report, arguments: list[str]) -> None:
+    """Set up once more, kill the Supervisor, and remove what is left."""
+
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        report.note("Not on a GitHub-hosted runner, so the Supervisor is not killed.")
+        return
+    confirm_setup(report, arguments, name="Setup after removal", log="setup-3.log")
+    service = service_run(report.results, "status.log")
+    orphaned = kill_supervisor(report, service)
+    keep_product_files(report.results, "mlxctl-files-killed")
+    remove(
+        report, service, orphaned=orphaned, suffix=" after the Supervisor was killed"
     )
 
 
@@ -467,11 +631,12 @@ def main() -> int:
     describe_mac(report)
 
     arguments = setup_arguments(chosen.runtime)
-    finished = first_setup(report, arguments)
+    finished = confirm_setup(report, arguments, log="setup-1.log")
     real_request(report)
     service = second_setup(report, arguments, finished)
-    keep_product_files(results)
+    keep_product_files(results, "mlxctl-files")
     remove(report, service)
+    remove_without_supervisor(report, arguments)
     return 0 if all(passed for _, passed, _ in report.checks) else 1
 
 
