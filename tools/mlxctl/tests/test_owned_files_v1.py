@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -628,7 +629,9 @@ def test_an_interrupted_deletion_can_be_finished(
     (paths.runtime_dir / name / "marker").touch()
 
     def fail(_name: str, *, dir_fd: int) -> None:
-        os.unlink("marker", dir_fd=dir_fd)
+        # The marker may already be gone: folders are listed in no fixed order.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink("marker", dir_fd=dir_fd)
         raise OSError(16, "Resource busy")
 
     with monkeypatch.context() as patch:
