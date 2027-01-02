@@ -82,7 +82,7 @@ class Mac:
         self.port = free_port()
         self.free_bytes = 200 * GIB
         self.online = True
-        self.reply = "mlxctl ready"
+        self.message: Mapping[str, object] = {"content": "Hello!"}
         self.pressure = "normal"
         self.fail: str | None = None
         self.during: dict[str, Callable[[], object]] = {}
@@ -216,10 +216,10 @@ class Mac:
                 return client.post(
                     url, json=options["json"], headers=options["headers"]
                 )
-        reply = "wrong" if self.fail == "verify.request" else self.reply
+        message = {} if self.fail == "verify.request" else self.message
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": reply}}]},
+            json={"choices": [{"message": message}]},
             request=httpx.Request("POST", url),
         )
 
@@ -436,16 +436,6 @@ def changes(preview: Mapping[str, object]) -> dict[str, dict]:
 
 
 ALWAYS = ["service.start", "verify.request"]
-
-
-@pytest.fixture
-def steady_size(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hold the removal size estimate still in tests that are not about it.
-
-    The plan fingerprint includes the estimate, so a log that grows between the
-    preview and the confirmation makes the removal plan stale (#90).
-    """
-    monkeypatch.setattr(production_host, "tree_size", lambda root: 0)
 
 
 def test_new_user_gets_a_working_service_and_a_rerun_changes_nothing(mac: Mac) -> None:
@@ -752,7 +742,6 @@ def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
     assert process.poll() is not None
 
 
-@pytest.mark.usefixtures("steady_size")
 def test_removal_works_without_the_model_cache(mac: Mac) -> None:
     mac.setup()
     shutil.rmtree(mac.home / "hub")
@@ -762,6 +751,37 @@ def test_removal_works_without_the_model_cache(mac: Mac) -> None:
     assert ready(removal) == REMOVAL
     assert removal["retained_paths"] == []
     assert mac.confirm(removal)["state"] == "complete"
+
+
+@pytest.mark.parametrize("field", ["content", "reasoning"])
+def test_setup_neither_returns_nor_stores_the_generated_text(
+    mac: Mac, field: str
+) -> None:
+    mac.message = {field: "Hi [/INST] there"}
+
+    result = mac.setup()
+
+    assert result["results"]["verify.request"] == {"ok": True, "text_in": field}
+    assert "INST" not in json.dumps(result)
+    stored = [path for path in mac.paths.state_dir.rglob("*") if path.is_file()]
+    assert stored
+    assert not any(b"INST" in path.read_bytes() for path in stored)
+
+
+def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
+    mac.setup()
+    log = mac.paths.log_dir / "supervisor.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("started\n")
+    removal = mac.preview("remove")
+
+    with log.open("a") as stream:
+        stream.write("one more line\n")
+
+    grown = mac.preview("remove")
+    assert grown["freed_bytes_estimate"] > removal["freed_bytes_estimate"]
+    assert mac.confirm(removal)["state"] == "complete"
+    assert not log.exists()
 
 
 def test_step_that_failed_partway_runs_again_for_the_first_choice(mac: Mac) -> None:
@@ -817,7 +837,7 @@ def test_setup_does_not_finish_with_another_gateway_configured(mac: Mac) -> None
 class Upstream(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers["content-length"]))
-        reply = json.dumps({"choices": [{"message": {"content": "mlxctl ready"}}]})
+        reply = json.dumps({"choices": [{"message": {"reasoning": "The user wants"}}]})
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(reply)))
@@ -1055,7 +1075,6 @@ REMOVAL = [
 ]
 
 
-@pytest.mark.usefixtures("steady_size")
 @pytest.mark.parametrize(
     ("step", "due"),
     [
@@ -1086,7 +1105,6 @@ def test_setup_restores_what_an_interrupted_removal_undid(
     assert codex.read_text() == configured
 
 
-@pytest.mark.usefixtures("steady_size")
 @pytest.mark.parametrize("folder", ["state_dir", "data_dir"])
 def test_setup_restores_what_a_partial_deletion_removed(
     mac: Mac, monkeypatch: pytest.MonkeyPatch, folder: str
@@ -1119,7 +1137,7 @@ def test_setup_restores_what_a_partial_deletion_removed(
 
 
 @pytest.fixture
-def interrupted_removal(mac: Mac, steady_size: None) -> Mac:
+def interrupted_removal(mac: Mac) -> Mac:
     mac.setup()
     mac.fail = "client.remove"
     removal = mac.preview("remove")

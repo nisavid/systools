@@ -183,7 +183,7 @@ class TestSetupOperationPort:
         self.clients = FakeOwner()
         self.supervisor = FakeOwner({"service.start": started("ready")})
         self.verifier = FakeOwner(
-            {"verify.request": {"ok": True, "text": "mlxctl ready"}}
+            {"verify.request": {"ok": True, "text_in": "content"}}
         )
         self.evidence = FakeEvidenceStore()
         self.desired_state = FakeDesiredState()
@@ -361,9 +361,9 @@ class TestSetupOperationPort:
             item.step_id for item in self.evidence.items if item.state == "complete"
         ] == list(step_states(preview))[:-2]
         assert isinstance(result["evidence"], list)
-        verification_evidence = result["evidence"][-1]["detail"]
-        assert "mlxctl ready" not in verification_evidence
-        assert "response_sha256" in verification_evidence
+        assert json.loads(result["evidence"][-1]["detail"]) == {
+            "result": {"ok": True, "text_in": "content"}
+        }
 
     def test_editing_service_identity_or_options_changes_plan_identity(self):
         port = self.port()
@@ -519,6 +519,16 @@ class TestSetupOperationPort:
         calls = [name for name, _parameters in self.supervisor.calls]
         assert calls.count("service.start") == 1
         assert self.verifier.calls == []
+
+    @pytest.mark.parametrize("result", [{"ok": True}, {"ok": False}])
+    def test_setup_fails_when_the_first_request_generates_nothing(self, result):
+        self.verifier = FakeOwner({"verify.request": result})
+        _preview, run = self._run()
+
+        with pytest.raises(ApplicationError, match="no generated text") as raised:
+            run()
+
+        assert raised.value.code == "setup_interrupted"
 
     def test_interrupted_setup_says_how_to_continue(self):
         self.model = FakeOwner(fail="model.install")
@@ -773,6 +783,50 @@ class TestSetupOperationPort:
         )
         assert state_remove[1]["paths"] == self.inventory.product_owned_paths
         assert self.inventory.shared_cache_paths[0] not in state_remove[1]["paths"]
+
+    def test_removal_goes_ahead_when_only_the_size_estimates_changed(self):
+        port = self.port()
+        preview = port.preview_removal()
+        assert preview["freed_bytes_estimate"] == 2 * GIB
+        assert preview["retained_bytes_estimate"] == 40 * GIB
+
+        self.inventory = replace(
+            self.inventory,
+            product_owned_bytes=2 * GIB + 1,
+            shared_cache_bytes=41 * GIB,
+        )
+        result = port.remove(
+            {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}
+        )
+
+        assert result["state"] == "complete"
+        assert result["freed_bytes_estimate"] == 2 * GIB + 1
+        assert result["retained_bytes_estimate"] == 41 * GIB
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"registered": False},
+            {"running_services": ("coding", "chat")},
+            {"product_owned_paths": ("~/.config/mlxctl", "~/elsewhere")},
+            {"references": {"~/.local/state/mlxctl": ("coding",)}},
+            {"shared_cache_paths": ("~/.cache/huggingface/hub/models--other",)},
+            {"unrelated_settings": ("Codex theme",)},
+        ],
+        ids=lambda change: next(iter(change)),
+    )
+    def test_removal_refuses_a_plan_that_changed_after_the_preview(self, change):
+        port = self.port()
+        preview = port.preview_removal()
+
+        self.inventory = replace(self.inventory, **change)
+        with pytest.raises(ApplicationError) as raised:
+            port.remove(
+                {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}
+            )
+
+        assert raised.value.code == "plan_changed"
+        assert self.supervisor.calls + self.clients.calls + self.config.calls == []
 
     def _remove(self, port, *, fails=False):
         preview = port.preview_removal()

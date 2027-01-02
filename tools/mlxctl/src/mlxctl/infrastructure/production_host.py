@@ -203,14 +203,39 @@ class GatewayVerificationPort:
                 "gateway_unreachable", f"nothing answers at {endpoint} ({error})"
             ) from error
         response.raise_for_status()
+        return {"ok": response.is_success, "text_in": _field_with_text(response)}
+
+
+def _field_with_text(response: httpx.Response) -> str:
+    """Name the message field that holds the text a completion generated.
+
+    A thinking model can spend the whole token limit on reasoning. mlx-lm then
+    leaves out ``message.content`` and returns only ``message.reasoning``. The
+    text itself stays out of setup results, which are displayed and stored.
+    """
+
+    invalid = "Gateway returned an invalid chat-completions response: "
+    try:
         payload = response.json()
-        try:
-            text = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise RuntimeError(
-                "Gateway returned an invalid chat-completions response"
-            ) from error
-        return {"ok": response.is_success, "text": str(text).strip()}
+    except ValueError as error:
+        raise RuntimeError(invalid + "it is not JSON") from error
+    choices = payload.get("choices") if isinstance(payload, Mapping) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(invalid + "it has no choices")
+    message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+    if not isinstance(message, Mapping):
+        # A malformed remote response is a Gateway failure, not a caller type error.
+        raise RuntimeError(invalid + "its first choice has no message")  # noqa: TRY004
+    for name in ("content", "reasoning"):
+        text = message.get(name)
+        if text is not None and not isinstance(text, str):
+            raise RuntimeError(invalid + f"message.{name} is not text")
+        if text and text.strip():
+            return name
+    raise RuntimeError(
+        "the model generated no text: message.content and message.reasoning "
+        "are both missing or empty in the Gateway's response"
+    )
 
 
 def client_configuration(
@@ -697,15 +722,27 @@ def optional_string(value: object) -> str | None:
 
 
 def tree_size(root: Path) -> int:
-    if not root.exists() or root.is_symlink():
+    """Add up the regular files under a path, skipping any that disappear."""
+
+    if root.is_symlink():
         return 0
-    if root.is_file():
-        return root.stat().st_size
+    if not root.is_dir():
+        return _file_size(root)
+    # Unlike Path.rglob on Python 3.11 and 3.12, os.walk skips a folder that
+    # disappears before it is read.
     return sum(
-        item.stat().st_size
-        for item in root.rglob("*")
-        if item.is_file() and not item.is_symlink()
+        _file_size(Path(folder, name))
+        for folder, _folders, names in os.walk(root)
+        for name in names
     )
+
+
+def _file_size(path: Path) -> int:
+    try:
+        status = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    return status.st_size if stat.S_ISREG(status.st_mode) else 0
 
 
 def plain(value: object) -> dict[str, object]:

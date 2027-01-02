@@ -173,7 +173,9 @@ complete.
 A step counts as finished only if its latest run finished with the inputs in the
 plan. Each run marks its step as due before it changes anything, and product
 removal does the same for the steps it undoes. Starting the service and sending
-the verification request never count as finished, so every setup does both. Setup
+the verification request never count as finished, so every setup does both. The
+request passes when the model generates any text, as an answer or as reasoning,
+because a thinking model can reach the token limit before it answers. Setup
 accepts only a run that has the service's current configuration. The Supervisor
 reports that, or why it cannot tell, when it is asked to start a service that
 already runs. Product removal itself plans from what is registered, running, and
