@@ -445,6 +445,13 @@ mlxctl cannot tell whether it is still the service, removal stops, names the
 service and process ID, and keeps mlxctl's state. Check the process with
 `ps -p PID`, stop it if it is the service, and run `mlxctl remove` again.
 
+Removal ends with a `Kept` list when something stays. A client setting that no
+longer has the value mlxctl set is yours now, so mlxctl leaves it. The list
+names the setting, its file, and the backup of the file from before mlxctl
+changed it. mlxctl keeps the backup and its ownership records in
+`~/.local/state/mlxctl/clients/`. If you run `mlxctl setup` again, it picks them
+up. Otherwise delete that folder when you no longer need the backup.
+
 Then uninstall the command with `uv tool uninstall mlxctl`.
 
 ## Understand the resource model

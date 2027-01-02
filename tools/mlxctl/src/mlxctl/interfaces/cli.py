@@ -147,6 +147,7 @@ def _add_command(
             if not confirmed:
                 Console().print("[bold]Resolved mutation plan[/bold]")
                 Console().print(Pretty(_plain(plan.value), expand_all=True))
+                _render_kept(plan.value)
                 if not typer.confirm("Apply this exact plan?"):
                     raise typer.Abort()
             parameters["confirmed"] = True
@@ -336,11 +337,29 @@ def _invoke(
         typer.echo(json.dumps(_plain(result.value), sort_keys=True, indent=2))
     else:
         Console().print(Pretty(_plain(result.value), expand_all=True))
+        _render_kept(result.value)
     if operation in {"check", "service.check"} and result.value.get("state") not in {
         "ok",
         "ready",
     }:
         raise typer.Exit(1)
+
+
+def _render_kept(value: Mapping[str, object]) -> None:
+    """End a removal plan or result with what stays on the Mac, and why."""
+
+    plan = value.get("plan")
+    sources = [value.get("resource"), *(plan if isinstance(plan, tuple | list) else ())]
+    for source in sources:
+        kept = source.get("kept") if isinstance(source, Mapping) else None
+        if not isinstance(kept, tuple | list) or not kept:
+            continue
+        typer.echo("\nKept:")
+        for item in kept:
+            typer.echo(f"  {item['what']} in {item['path']}")
+            typer.echo(f"    {item['reason']}")
+            if "backup_path" in item:
+                typer.echo(f"    Backup of the original file: {item['backup_path']}")
 
 
 def _render_error(error: ApplicationError, *, json_output: bool) -> None:

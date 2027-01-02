@@ -749,7 +749,9 @@ class TestProductionComposition:
             owned.mkdir()
             link = root / "link"
             link.symlink_to(owned, target_is_directory=True)
-            remover = OwnedStateRemover((owned,), confirm_stopped=lambda: None)
+            remover = OwnedStateRemover(
+                (owned,), client_records=root / "clients", confirm_stopped=lambda: None
+            )
 
             with pytest.raises(ApplicationError, match="outside mlxctl ownership"):
                 remover.execute(

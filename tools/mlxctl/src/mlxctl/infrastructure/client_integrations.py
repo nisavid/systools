@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -24,10 +24,12 @@ from mlxctl.application.config_schema import (
     ClientSettings,
     validate_hindsight_profile_name,
 )
+from mlxctl.application.setup import KeptItem
 from mlxctl.infrastructure.gateway_credential import read_gateway_token
 
 _HINDSIGHT_API_KEY = "HINDSIGHT_API_LLM_API_KEY"
 _REDACTED = "<redacted>"
+_RECORDS = "*.ownership.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1294,6 +1296,68 @@ def _load_toml(path: Path) -> TOMLDocument:
 def _parse_toml(raw: bytes) -> TOMLDocument:
     text = raw.decode()
     return tomlkit.parse(text) if text.strip() else tomlkit.document()
+
+
+def has_client_records(ownership_dir: Path) -> bool:
+    """Say whether client settings are left that only these records can undo."""
+
+    return any(ownership_dir.glob(_RECORDS))
+
+
+def kept_client_settings(
+    ownership_dir: Path, *, removing: Collection[str] = ()
+) -> tuple[KeptItem, ...]:
+    """List the settings that the ownership records still hold, without values.
+
+    Removing an integration leaves a setting, and its record, if the setting no
+    longer has the value that mlxctl set. An integration that was deleted from
+    the configuration is not removed at all. `removing` names integrations that
+    are still to be removed, so what they will leave is not known yet.
+    """
+
+    kept: list[KeptItem] = []
+    for record in sorted(ownership_dir.glob(_RECORDS)):
+        name = record.name.split(".")[0].split("-")[0]
+        if name in removing:
+            continue
+        try:
+            manifest = _load_manifest(record, name, False)
+        except (OSError, ValueError, ClientIntegrationConflict):
+            kept.append(
+                KeptItem(
+                    f"{name.title()} ownership record",
+                    str(record),
+                    "mlxctl cannot read it.",
+                )
+            )
+            continue
+        kept.extend(
+            KeptItem(
+                f"{name.title()} setting {'.'.join(item['path'])}",
+                str(manifest["config_path"]),
+                "mlxctl did not set it back: it changed after mlxctl set it, or its "
+                "client is no longer configured.",
+                str(manifest["backup_path"]),
+            )
+            for item in _owned_fields(manifest)
+        )
+        catalog = manifest.get("catalog")
+        if isinstance(catalog, dict):
+            path = Path(str(catalog["path"]))
+            current, exists = _read(path)
+            if exists and _digest(current) not in {
+                catalog.get("applied_digest"),
+                catalog.get("before_digest"),
+            }:
+                kept.append(
+                    KeptItem(
+                        f"{name.title()} model catalog",
+                        str(path),
+                        "It changed after mlxctl wrote it.",
+                        str(catalog["backup_path"]) if catalog.get("existed") else None,
+                    )
+                )
+    return tuple(kept)
 
 
 def _load_manifest(path: Path, integration: str, optional: bool) -> dict[str, object]:

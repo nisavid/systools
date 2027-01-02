@@ -54,6 +54,17 @@ from what is left.
 - If `mlxd` still answers, or a recorded process still runs or cannot be
   identified, removal fails with `removal_interrupted` and keeps desired and
   operational state. The message names each such service and process ID.
+- A client setting or Codex model catalog that no longer has the value mlxctl
+  wrote stays, as do the settings of a client that was deleted from
+  `config.toml` without `mlxctl client remove`. mlxctl then keeps `clients/` in its state directory, with the
+  ownership records and backups, and deletes the rest. A later setup uses those
+  records, so a removal after it can still restore the original values.
+
+Removal that leaves something is still complete and exits with status 0. The
+result has a `kept` list, which is empty if nothing stays. Each entry has `what`,
+`path`, and `reason`, and `backup_path` where there is a backup. It never holds
+the value of a setting. Human-readable output ends with the same list. The plan
+has a `kept` list too, with what is already known to stay.
 
 ## Owned paths
 

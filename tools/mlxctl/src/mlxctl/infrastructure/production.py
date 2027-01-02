@@ -26,6 +26,7 @@ from mlxctl.application.setup import (
     RecommendedProfile,
     SetupPlanner,
 )
+from mlxctl.infrastructure.client_integrations import kept_client_settings
 from mlxctl.infrastructure.composition import (
     ApplicationComposition,
     compose_application,
@@ -470,6 +471,7 @@ def compose_local(
         removal_inventory=lambda: removal_inventory(
             paths, launchd, config_store, hub_supply, resolved_home
         ),
+        kept_after_removal=partial(kept_client_settings, paths.state_dir / "clients"),
         desired_state=SetupDesiredState(
             config_store,
             state_store,
@@ -502,6 +504,7 @@ def compose_local(
             application,
             OwnedStateRemover(
                 (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir),
+                client_records=paths.state_dir / "clients",
                 confirm_stopped=confirm_stopped,
             ),
         )

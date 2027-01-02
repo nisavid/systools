@@ -31,6 +31,8 @@ from mlxctl.infrastructure.client_integrations import (
     CodexModelMetadata,
     LocalClientIntegrationFactory,
     SamplingProfile,
+    has_client_records,
+    kept_client_settings,
 )
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
@@ -117,9 +119,14 @@ class OwnedStateRemover:
     """Remove only the exact product paths supplied by composition."""
 
     def __init__(
-        self, owned_paths: Sequence[Path], *, confirm_stopped: Callable[[], None]
+        self,
+        owned_paths: Sequence[Path],
+        *,
+        client_records: Path,
+        confirm_stopped: Callable[[], None],
     ) -> None:
         self._owned = frozenset(path.expanduser().absolute() for path in owned_paths)
+        self._client_records = client_records
         self._confirm_stopped = confirm_stopped
 
     def execute(
@@ -145,12 +152,24 @@ class OwnedStateRemover:
                 raise ApplicationError(
                     "unsafe_path", f"refusing to follow product-state symlink: {path}"
                 )
-            if path.is_dir():
-                shutil.rmtree(path)
-            elif path.exists():
-                path.unlink()
-            removed.append(str(path))
+            for target in self._without_client_records(path):
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink(missing_ok=True)
+                removed.append(str(target))
         return {"removed_paths": removed}
+
+    def _without_client_records(self, path: Path) -> tuple[Path, ...]:
+        """Spare the records of client settings that are still in place."""
+
+        if path != self._client_records.parent or not has_client_records(
+            self._client_records
+        ):
+            return (path,)
+        return tuple(
+            child for child in sorted(path.iterdir()) if child != self._client_records
+        )
 
 
 class SystemSetupPreflight:
@@ -523,6 +542,7 @@ def removal_inventory(
         shared_cache_paths=tuple(str(item.snapshot_path) for item in cache.revisions),
         shared_cache_bytes=sum(item.size_on_disk for item in cache.revisions),
         unrelated_settings=(str(home / ".codex"), str(home / ".hindsight")),
+        kept=kept_client_settings(paths.state_dir / "clients", removing=config.clients),
     )
 
 

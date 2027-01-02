@@ -28,7 +28,9 @@ import psutil
 import pytest
 import tomlkit
 from huggingface_hub import scan_cache_dir
+from typer.testing import CliRunner
 
+from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.setup import SetupPreflight
 from mlxctl.infrastructure import client_integrations, production, production_host
@@ -51,6 +53,7 @@ from mlxctl.infrastructure.setup_port import OperationalSetupEvidenceStore
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supervisor_v1 import PressureLevel, ProcessIdentity
 from mlxctl.infrastructure.system_adapters import birth_token
+from mlxctl.interfaces.cli import build_cli
 
 GIB = 1024**3
 BUNDLE = "optiq-0.3.3-py313-macos-arm64"
@@ -155,6 +158,16 @@ class Mac:
             )
         )
         return cast(dict, result.value["resource"])
+
+    def type(self, *words: str) -> str:
+        """Run a command in a terminal and return what it prints."""
+
+        app = build_cli(
+            self._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+        )
+        result = CliRunner().invoke(app, list(words))
+        assert result.exit_code == 0, result.output
+        return result.output
 
     def setup(self, **choices: object) -> dict:
         return self.confirm(self.preview("setup", **choices), **choices)
@@ -1318,3 +1331,96 @@ def test_supervisor_stop_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:
 
     assert (result["state"], result["already_stopped"]) == ("stopped", False)
     assert process.poll() is not None
+
+
+@pytest.fixture
+def edited_codex(mac: Mac) -> Path:
+    """Codex settings that the user had before setup and edited after it."""
+
+    codex = mac.home / ".codex/config.toml"
+    codex.parent.mkdir()
+    codex.write_text('model_provider = "original"\n')
+    mac.setup()
+    document = tomlkit.parse(codex.read_text())
+    assert document["model_provider"] != "original"
+    document["model_provider"] = "edited"
+    codex.write_text(tomlkit.dumps(document))
+    return codex
+
+
+def test_removal_keeps_the_records_of_settings_it_skipped(
+    mac: Mac, edited_codex: Path
+) -> None:
+    clients = mac.paths.state_dir / "clients"
+
+    result = mac.confirm(mac.preview("remove"))
+
+    assert result["state"] == "complete"
+    backup = clients / "codex.config.backup"
+    assert result["kept"] == [
+        {
+            "what": "Codex setting model_provider",
+            "path": str(edited_codex),
+            "reason": "mlxctl did not set it back: it changed after mlxctl set it, "
+            "or its client is no longer configured.",
+            "backup_path": str(backup),
+        }
+    ]
+    assert "original" not in json.dumps(result["kept"])
+    assert backup.read_text() == 'model_provider = "original"\n'
+    assert tomlkit.parse(edited_codex.read_text()) == {"model_provider": "edited"}
+    assert "desired_state_retained" not in json.dumps(result)
+    assert list(mac.paths.state_dir.iterdir()) == [clients]
+    assert not list(clients.glob("hindsight*"))
+    assert not mac.paths.config_file.exists()
+
+    again = mac.preview("remove")
+    assert again["kept"] == result["kept"]
+    assert mac.confirm(again)["kept"] == result["kept"]
+    assert backup.exists()
+
+
+def test_setup_after_removal_picks_kept_records_up(
+    mac: Mac, edited_codex: Path
+) -> None:
+    mac.confirm(mac.preview("remove"))
+
+    assert mac.setup()["state"] == "complete"
+    assert mac.confirm(mac.preview("remove"))["kept"] == []
+
+    assert tomlkit.parse(edited_codex.read_text()) == {"model_provider": "original"}
+    assert not mac.paths.state_dir.exists()
+
+
+def test_removal_keeps_a_model_catalog_that_was_edited(mac: Mac) -> None:
+    mac.setup()
+    catalog = mac.paths.state_dir / "clients/codex-model-catalog.json"
+    catalog.write_text("{}")
+
+    (kept,) = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert (kept["what"], kept["path"]) == ("Codex model catalog", str(catalog))
+    assert catalog.read_text() == "{}"
+
+
+def test_removal_names_an_ownership_record_it_cannot_read(mac: Mac) -> None:
+    clients = mac.paths.state_dir / "clients"
+    clients.mkdir(parents=True, mode=0o700)
+    record = clients / "codex.ownership.json"
+    record.write_text("damaged")
+
+    (kept,) = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert kept["path"] == str(record)
+    assert record.exists()
+
+
+@pytest.mark.usefixtures("edited_codex")
+def test_removal_says_in_the_terminal_what_it_kept(mac: Mac) -> None:
+    output = mac.type("remove", "--yes")
+
+    summary = output[output.index("\nKept:\n") :]
+    assert f"Codex setting model_provider in {mac.home}/.codex/config.toml" in summary
+    assert "mlxctl did not set it back" in summary
+    assert f"{mac.paths.state_dir}/clients/codex.config.backup" in summary
+    assert "Kept:" not in mac.type("status")

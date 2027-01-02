@@ -434,6 +434,16 @@ class PlanExecutionError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class KeptItem:
+    """Something that product removal leaves, and what to do about it."""
+
+    what: str
+    path: str
+    reason: str
+    backup_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RemovalInventory:
     running_services: tuple[str, ...] = ()
     registered: bool = False
@@ -444,6 +454,7 @@ class RemovalInventory:
     shared_cache_bytes: int = 0
     references: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     unrelated_settings: tuple[str, ...] = ()
+    kept: tuple[KeptItem, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "running_services", tuple(self.running_services))
@@ -472,6 +483,7 @@ class RemovalPlan:
     retained_paths: tuple[str, ...]
     retained_bytes_estimate: int
     retained_settings: tuple[str, ...]
+    kept: tuple[KeptItem, ...] = ()
 
 
 StepExecutor = Callable[[PlanStep], SetupEvidence]
@@ -779,6 +791,7 @@ class SetupPlanner:
             retained_paths=inventory.shared_cache_paths,
             retained_bytes_estimate=inventory.shared_cache_bytes,
             retained_settings=inventory.unrelated_settings,
+            kept=inventory.kept,
         )
 
     def apply_removal(
