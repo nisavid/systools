@@ -31,9 +31,62 @@ mlxctl generates a literal executable path and the private module target in
 that needs the Supervisor registers or kickstarts it and waits for the private
 control socket. Read-only operations never activate it.
 
+When mlxctl registers the LaunchAgent, what it does with the file depends on what
+it finds. It keeps the path and SHA-256 digest of a file it wrote in operational
+state.
+
+| File found | mlxctl |
+| --- | --- |
+| None | Writes the file and records it. |
+| Matches the record | Updates the file and records it. |
+| No matching record, same content | Leaves the file, and does not record it. |
+| No matching record, other content | Replaces the file so that `mlxd` can start, and does not record it. |
+
+If a deployment owner adopts a file that mlxctl wrote without changing it, the
+record still matches, and product removal deletes the file. Applying the
+deployment again restores it.
+
 `mlxctl supervisor stop` drains all Service Runs, stops the Gateway, replies to
 the caller, closes the control service, and lets `mlxd` exit. `launchd` does not
 restart it.
+
+When `mlxd` is not running, `mlxctl supervisor stop` checks the process of every
+recorded Service Run and stops the ones that still run. It fails, and keeps the
+run's record, if one does not stop or cannot be identified.
+
+## Product removal
+
+`mlxctl remove` drains and stops the services, unregisters the LaunchAgent,
+deletes its file if mlxctl wrote it, removes its client settings, and deletes the
+owned paths below. A rerun plans
+from what is left.
+
+- `mlxd` stops its own Service Runs. If `mlxd` is down, or restarted after a
+  running service was deleted from `config.toml`, mlxctl stops the recorded
+  process itself. It does the same when a process is still there after `mlxd`
+  recorded its run as stopped, also when removal is run again. Before each signal it checks the process ID, the start time,
+  and that the current user owns the process.
+- Before it deletes state, mlxctl waits up to 30 seconds for `mlxd` to close its
+  control socket, then checks the process of every recorded Service Run again.
+- If `mlxd` still answers, or a recorded process still runs or cannot be
+  identified, removal fails with `removal_interrupted` and keeps desired and
+  operational state. The message names each such service and process ID.
+- A client setting or Codex model catalog that no longer has the value mlxctl
+  wrote stays, as do the settings of a client that was deleted from
+  `config.toml` without `mlxctl client remove`. mlxctl then keeps `clients/` in its state directory, with the
+  ownership records and backups, and deletes the rest. A later setup uses those
+  records, so a removal after it can still restore the original values.
+- The LaunchAgent file is deleted only if it is a regular file, not a link, and
+  still matches the record. Otherwise it stays, also when an mlxctl version
+  without these records installed it. The job is unregistered either way, but
+  macOS may register a file that stays again at the next login, inactive.
+
+Removal that leaves something is still complete and exits with status 0. The
+result has a `kept` list, which is empty if nothing stays. Each entry has `what`,
+`path`, and `reason`, with `backup_path` where there is a backup and `command`
+where a command deletes the item. It never holds the value of a setting.
+Human-readable output ends with the same list. The plan has a `kept` list too,
+with what is already known to stay.
 
 ## Owned paths
 

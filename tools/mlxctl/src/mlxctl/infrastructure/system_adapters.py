@@ -7,6 +7,7 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -256,14 +257,14 @@ class MacOSProcessProbe:
 
     def identity(self, process: ManagedProcess) -> ProcessIdentity:
         observed = self._process_factory(process.pid)
-        return ProcessIdentity(process.pid, _birth_token(observed.create_time()))
+        return ProcessIdentity(process.pid, birth_token(start_time(observed)))
 
     def identity_matches(self, identity: ProcessIdentity) -> bool:
         try:
             process = self._process_factory(identity.pid)
             if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                 return False
-            return _birth_token(process.create_time()) == identity.birth_token
+            return birth_token(start_time(process)) == identity.birth_token
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             return False
 
@@ -645,8 +646,40 @@ def _validate_argv(argv: Sequence[str]) -> tuple[str, ...]:
     return exact
 
 
-def _birth_token(created_at: float) -> str:
-    return f"psutil-create-time:{float(created_at).hex()}"
+_BIRTH_TOKEN_PREFIX = "psutil-create-time:"
+
+
+def start_time(process: psutil.Process) -> float:
+    """Return the start time that the kernel recorded, without any correction.
+
+    On macOS, psutil's public start time moves when the system clock is corrected
+    after psutil was imported, so two processes can read different times for the
+    same process. psutil's own identity check reads the fixed time this way too.
+    """
+
+    if sys.platform == "darwin":
+        native = getattr(process, "_proc", None)
+        if native is not None:
+            try:
+                return float(native.create_time(monotonic=True))
+            except TypeError:
+                pass  # this psutil version never corrects the time
+    return process.create_time()
+
+
+def birth_token(created_at: float) -> str:
+    return f"{_BIRTH_TOKEN_PREFIX}{float(created_at).hex()}"
+
+
+def recorded_start_time(token: str) -> float | None:
+    """Read the start time back from a birth token."""
+
+    if not token.startswith(_BIRTH_TOKEN_PREFIX):
+        return None
+    try:
+        return float.fromhex(token.removeprefix(_BIRTH_TOKEN_PREFIX))
+    except (OverflowError, ValueError):
+        return None
 
 
 def _require_literal_loopback(host: str, purpose: str) -> None:

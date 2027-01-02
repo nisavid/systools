@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict
 from typing import Protocol, cast
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import (
     ExactSetupSelection,
     InstalledArtifacts,
+    KeptItem,
     PlanExecutionError,
     PlanStep,
     RemovalInventory,
@@ -142,6 +144,7 @@ _START_CHECK_SECONDS = 0.5
 
 PreflightProvider = Callable[[bool], SetupPreflight]
 RemovalInventoryProvider = Callable[[], RemovalInventory]
+KeptProvider = Callable[[], Sequence[KeptItem]]
 
 
 class SetupOperationPort:
@@ -160,6 +163,7 @@ class SetupOperationPort:
         verifier: OperationOwner,
         evidence: EvidenceStore,
         removal_inventory: RemovalInventoryProvider,
+        kept_after_removal: KeptProvider,
         desired_state: DesiredState,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -173,6 +177,7 @@ class SetupOperationPort:
         self._verifier = verifier
         self._evidence = evidence
         self._removal_inventory = removal_inventory
+        self._kept_after_removal = kept_after_removal
         self._desired_state = desired_state
         self._sleep = sleep
 
@@ -255,8 +260,12 @@ class SetupOperationPort:
             return preview
         self._assert_plan_identity(parameters, preview)
         results: dict[str, object] = {}
+        kept: list[dict[str, object]] = []
 
         def execute_step(step: PlanStep) -> SetupEvidence:
+            if step.id == "state.remove":
+                # Why something stays is known only from the state deleted here.
+                kept.extend(_kept(self._kept_after_removal()))
             result = self._execute_removal_step(step)
             results[step.id] = result
             return SetupEvidence.complete(step, _json({"result": result}))
@@ -271,12 +280,15 @@ class SetupOperationPort:
                 str(error),
                 next_actions=("mlxctl remove",),
             ) from error
+        if "state.remove" not in results:
+            kept.extend(_kept(self._kept_after_removal()))
         return {
             **preview,
             "state": "complete",
             "complete": execution.complete,
             "results": _plain(results),
             "evidence": [_plain(item) for item in execution.evidence],
+            "kept": kept,
         }
 
     def _setup_plan(self, parameters: Mapping[str, object]) -> SetupPlan:
@@ -537,6 +549,7 @@ class SetupOperationPort:
                 "references": plan.references,
                 "retained_paths": plan.retained_paths,
                 "retained_settings": plan.retained_settings,
+                "kept": _kept(plan.kept),
             },
         )
         return {
@@ -549,6 +562,7 @@ class SetupOperationPort:
             "retained_paths": list(plan.retained_paths),
             "retained_bytes_estimate": plan.retained_bytes_estimate,
             "retained_settings": list(plan.retained_settings),
+            "kept": _kept(plan.kept),
         }
 
     def _execute_removal_step(self, step: PlanStep) -> Mapping[str, object]:
@@ -563,12 +577,19 @@ class SetupOperationPort:
             return self._supervisor.execute(
                 "supervisor.unregister", {"confirmed": True}
             )
+        if step.id == "launch_agent.remove":
+            return self._supervisor.execute("launch_agent.remove", {"confirmed": True})
         if step.id == "client.remove":
             results = {}
             for client in _strings(step.inputs.get("clients", ())):
-                results[client] = self._clients.execute(
-                    "client.remove", {"resource": client, "confirmed": True}
+                result = dict(
+                    self._clients.execute(
+                        "client.remove", {"resource": client, "confirmed": True}
+                    )
                 )
+                # The next step deletes the desired state, also of this client.
+                result.pop("desired_state_retained", None)
+                results[client] = result
             return results
         if step.id == "state.remove":
             paths = tuple(_strings(step.inputs.get("paths", ())))
@@ -587,6 +608,13 @@ class SetupOperationPort:
                 "the setup or removal plan changed after review",
                 next_actions=("review the newly rendered exact plan",),
             )
+
+
+def _kept(items: Sequence[KeptItem]) -> list[dict[str, object]]:
+    return [
+        {key: value for key, value in asdict(item).items() if value is not None}
+        for item in items
+    ]
 
 
 def _selection(

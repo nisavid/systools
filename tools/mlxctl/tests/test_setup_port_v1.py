@@ -219,6 +219,7 @@ class TestSetupOperationPort:
             verifier=self.verifier,
             evidence=evidence or self.evidence,
             removal_inventory=lambda: self.inventory,
+            kept_after_removal=lambda: (),
             desired_state=self.desired_state,
             sleep=lambda _seconds: None,
         )

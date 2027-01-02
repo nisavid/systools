@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import socket
 import stat
+import sys
 import tempfile
 from pathlib import Path
 from subprocess import Popen
@@ -39,6 +40,7 @@ from mlxctl.infrastructure.system_adapters import (
     MacOSProcessLauncher,
     MacOSProcessProbe,
     SystemClock,
+    start_time,
 )
 
 _REVISION = "70a3aa32c7feef511182bf16aa332f37e8d82014"
@@ -302,6 +304,34 @@ class TestProcessProbe:
         assert probe.identity_matches(identity)
         observed.created_at += 1
         assert not probe.identity_matches(identity)
+
+    def test_identity_survives_a_clock_correction(self, monkeypatch) -> None:
+        observed = _FakePsutilProcess(8123)
+        started = observed.created_at
+        observed.__dict__["_proc"] = SimpleNamespace(
+            create_time=lambda *, monotonic: started
+        )
+        probe = MacOSProcessProbe(
+            process_factory=lambda pid: cast(psutil.Process, observed)
+        )
+        monkeypatch.setattr(sys, "platform", "darwin")
+        identity = probe.identity(type("Managed", (), {"pid": 8123})())
+
+        observed.created_at += 2  # psutil moves the public start time
+
+        assert probe.identity_matches(identity)
+
+    def test_start_time_without_the_fixed_one(self, monkeypatch) -> None:
+        observed = _FakePsutilProcess(8123)
+        observed.__dict__["_proc"] = SimpleNamespace(create_time=lambda: 0.0)
+        monkeypatch.setattr(sys, "platform", "darwin")
+
+        assert start_time(cast(psutil.Process, observed)) == observed.created_at
+
+    def test_installed_psutil_offers_the_fixed_start_time(self) -> None:
+        native = psutil.Process().__dict__["_proc"]
+
+        assert native.create_time(monotonic=True) > 0
 
     def test_readiness_is_bounded_to_openai_models_on_literal_loopback(self) -> None:
         requests: list[httpx.Request] = []

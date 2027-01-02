@@ -507,9 +507,7 @@ class Supervisor:
         """Stop one Service Run without disturbing sibling runs."""
 
         with self._lock:
-            service = self._desired_state.service(name)
-            if service is None:
-                raise ServiceNotFoundError(name)
+            service = self._known_service_locked(name)
             run = self._runs.get(name)
             operation_id = self._begin_operation_locked("service.stop", name)
             if run is None or run.status.state in {
@@ -548,11 +546,8 @@ class Supervisor:
     def drain_service(self, name: str) -> ServiceDrainStatus:
         """Reject new work for one route and wait boundedly for active work."""
 
-        service = self._desired_state.service(name)
-        if service is None:
-            raise ServiceNotFoundError(name)
-        route = self._gateway_route(service)
         with self._lock:
+            route = self._gateway_route(self._known_service_locked(name))
             run = self._runs.get(name)
             endpoint = (
                 f"http://127.0.0.1:{run.status.upstream_port}"
@@ -914,6 +909,17 @@ class Supervisor:
                 self._finish_operation_locked(
                     operation_id, "failed", error=run.status.error
                 )
+
+    def _known_service_locked(self, name: str) -> InferenceService:
+        """Find a service to wind down, even after its definition was deleted."""
+
+        service = self._desired_state.service(name)
+        if service is not None:
+            return service
+        run = self._runs.get(name)
+        if run is None:
+            raise ServiceNotFoundError(name)
+        return run.service
 
     def _terminate_locked(self, run: _Run) -> None:
         process = run.process

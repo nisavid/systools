@@ -8,7 +8,8 @@ import plistlib
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -25,12 +26,14 @@ from mlxctl.application.config_schema import (
     validate_config,
 )
 from mlxctl.application.dispatch import ApplicationError
-from mlxctl.application.setup import RemovalInventory, SetupPreflight
+from mlxctl.application.setup import KeptItem, RemovalInventory, SetupPreflight
 from mlxctl.infrastructure.client_integrations import (
     ClientConfiguration,
     CodexModelMetadata,
     LocalClientIntegrationFactory,
     SamplingProfile,
+    has_client_records,
+    kept_client_settings,
 )
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
@@ -113,11 +116,49 @@ class ProductionLaunchdAdapter(LaunchdAdapter):
         return super().install()
 
 
+class LaunchAgentRecord:
+    """Keep the digest of the LaunchAgent plist in operational state."""
+
+    def __init__(
+        self,
+        state_store: OperationalStateStore,
+        *,
+        clock: Callable[[], int] = time.time_ns,
+    ) -> None:
+        self._state_store = state_store
+        self._clock = clock
+
+    def digest(self, path: Path) -> str | None:
+        latest = None
+        for snapshot in self._state_store.snapshots("launch_agent"):
+            if snapshot["id"] == str(path):
+                latest = snapshot.get("sha256")
+        return latest if isinstance(latest, str) else None
+
+    def record(self, path: Path, digest: str | None) -> None:
+        self._state_store.put_snapshot(
+            {
+                "kind": "launch_agent",
+                "id": str(path),
+                "version": self._clock(),
+                "sha256": digest,
+            }
+        )
+
+
 class OwnedStateRemover:
     """Remove only the exact product paths supplied by composition."""
 
-    def __init__(self, owned_paths: Sequence[Path]) -> None:
+    def __init__(
+        self,
+        owned_paths: Sequence[Path],
+        *,
+        client_records: Path,
+        confirm_stopped: Callable[[], None],
+    ) -> None:
         self._owned = frozenset(path.expanduser().absolute() for path in owned_paths)
+        self._client_records = client_records
+        self._confirm_stopped = confirm_stopped
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
@@ -134,18 +175,41 @@ class OwnedStateRemover:
             raise ApplicationError(
                 "unsafe_path", "refusing to remove a path outside mlxctl ownership"
             )
+        # The records being deleted are the only way to find these processes.
+        self._confirm_stopped()
         removed = []
         for path in requested:
             if path.is_symlink():
                 raise ApplicationError(
                     "unsafe_path", f"refusing to follow product-state symlink: {path}"
                 )
-            if path.is_dir():
-                shutil.rmtree(path)
-            elif path.exists():
-                path.unlink()
-            removed.append(str(path))
+            for target in self._without_client_records(path):
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink(missing_ok=True)
+                removed.append(str(target))
         return {"removed_paths": removed}
+
+    def _without_client_records(self, path: Path) -> tuple[Path, ...]:
+        """Spare the records of client settings that are still in place."""
+
+        # Any owned path can hold the records, a path can be relative, and a link
+        # can lead to them. Such a link stays, so that their path still works.
+        records = self._client_records
+        written = Path(os.path.abspath(path)), Path(os.path.abspath(records))
+        actual = path.resolve(), records.resolve()
+        if not has_client_records(records) or not any(
+            target.is_relative_to(holder) for holder, target in (written, actual)
+        ):
+            return (path,)
+        if path.is_symlink() or actual[0] == actual[1]:
+            return ()
+        return tuple(
+            target
+            for child in sorted(path.iterdir())
+            for target in self._without_client_records(child)
+        )
 
 
 class SystemSetupPreflight:
@@ -478,13 +542,33 @@ def client_request(
     return dict(value)
 
 
+def kept_items(
+    paths: MlxctlPaths, launchd: LaunchdAdapter, *, removing: Collection[str] = ()
+) -> tuple[KeptItem, ...]:
+    """List what removal leaves, apart from clients that are still to be removed."""
+
+    plist = launchd.kept_plist()
+    return (
+        *((plist,) if plist is not None else ()),
+        *kept_client_settings(paths.state_dir / "clients", removing=removing),
+    )
+
+
 def removal_inventory(
     paths: MlxctlPaths,
     launchd: LaunchdAdapter,
     config_store: ConfigStore[MlxctlConfig],
     supply: ModelSupply,
     home: Path,
+    *,
+    surviving: Collection[str] = (),
 ) -> RemovalInventory:
+    """Find what removal has to stop, delete, or keep.
+
+    `surviving` names services whose process still runs, also where mlxd recorded
+    the run as stopped.
+    """
+
     config = (
         config_store.load().value
         if config_store.exists
@@ -496,13 +580,12 @@ def removal_inventory(
         for item in OperationalStateStore(paths.state_db).snapshots("service_run")
         if item.get("service")
     }
-    running = tuple(
-        sorted(
-            service
-            for service, state in run_states.items()
-            if state in {"starting", "ready", "unhealthy", "stopping"}
-        )
-    )
+    active = {
+        service
+        for service, state in run_states.items()
+        if state in {"starting", "ready", "unhealthy", "stopping"}
+    }
+    running = tuple(sorted(active.union(surviving)))
     owned = tuple(
         str(path)
         for path in (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)
@@ -512,12 +595,14 @@ def removal_inventory(
     return RemovalInventory(
         running_services=running,
         registered=launchd.status().registered,
+        launch_agent=str(plist) if (plist := launchd.owned_plist()) else None,
         client_integrations=tuple(sorted(config.clients)),
         product_owned_paths=owned,
         product_owned_bytes=sum(tree_size(Path(path)) for path in owned),
         shared_cache_paths=tuple(str(item.snapshot_path) for item in cache.revisions),
         shared_cache_bytes=sum(item.size_on_disk for item in cache.revisions),
         unrelated_settings=(str(home / ".codex"), str(home / ".hindsight")),
+        kept=kept_items(paths, launchd, removing=config.clients),
     )
 
 

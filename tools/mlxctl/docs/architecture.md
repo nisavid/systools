@@ -204,6 +204,10 @@ reports that, or why it cannot tell, when it is asked to start a service that
 already runs. Product removal itself plans from what is registered, running, and
 configured.
 
+Draining and stopping a service, and stopping the Supervisor, use the service
+stored with its live Service Run once `config.toml` no longer defines it. So a
+service deleted from the file while it runs can still be stopped and removed.
+
 Per-service admission is bounded and returns a stable retryable
 response at the concurrency limit.
 

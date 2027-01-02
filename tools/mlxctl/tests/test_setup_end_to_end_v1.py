@@ -24,9 +24,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
+import psutil
 import pytest
+import tomlkit
 from huggingface_hub import scan_cache_dir
+from typer.testing import CliRunner
 
+from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.setup import SetupPreflight
 from mlxctl.infrastructure import client_integrations, production, production_host
@@ -48,6 +52,8 @@ from mlxctl.infrastructure.runtime_supply import (
 from mlxctl.infrastructure.setup_port import OperationalSetupEvidenceStore
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supervisor_v1 import PressureLevel, ProcessIdentity
+from mlxctl.infrastructure.system_adapters import birth_token
+from mlxctl.interfaces.cli import build_cli
 
 GIB = 1024**3
 BUNDLE = "optiq-0.3.3-py313-macos-arm64"
@@ -90,6 +96,7 @@ class Mac:
         self.model_downloads = 0
         self.launches: list[tuple[str, ...]] = []
         self.surviving: dict[int, FakeProcess] = {}
+        self.unstoppable = False
         self.load_seconds = 0.0
         self.requests = 0
         self.upstream_port: int | None = None
@@ -97,6 +104,33 @@ class Mac:
         self.registered = False
         self._daemon: threading.Thread | None = None
         self._stop_daemon: Callable[[], None] = lambda: None
+
+    def process(self, pid: int) -> psutil.Process:
+        """What psutil finds when mlxctl looks for a process by itself."""
+
+        process = self.surviving.get(pid)
+        if process is None or process.poll() is not None:
+            raise psutil.NoSuchProcess(pid)
+
+        def end() -> None:
+            if not self.unstoppable:
+                process.terminate()
+
+        def wait(timeout: float) -> None:
+            if process.poll() is None:
+                raise psutil.TimeoutExpired(timeout, pid)
+
+        return cast(
+            psutil.Process,
+            SimpleNamespace(
+                create_time=lambda: process.started,
+                status=lambda: psutil.STATUS_RUNNING,
+                uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+                terminate=end,
+                kill=end,
+                wait=wait,
+            ),
+        )
 
     # The commands that the user runs
 
@@ -125,6 +159,16 @@ class Mac:
         )
         return cast(dict, result.value["resource"])
 
+    def type(self, *words: str) -> str:
+        """Run a command in a terminal and return what it prints."""
+
+        app = build_cli(
+            self._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+        )
+        result = CliRunner().invoke(app, list(words))
+        assert result.exit_code == 0, result.output
+        return result.output
+
     def setup(self, **choices: object) -> dict:
         return self.confirm(self.preview("setup", **choices), **choices)
 
@@ -139,13 +183,15 @@ class Mac:
 
     @property
     def config(self) -> dict:
-        import tomlkit
-
         return tomlkit.parse(self.paths.config_file.read_text()).unwrap()
 
     def append_to_config(self, text: str) -> None:
         with self.paths.config_file.open("a") as stream:
             stream.write(text)
+
+    @property
+    def plist(self) -> Path:
+        return self.home / "Library/LaunchAgents/io.nisavid.mlxd.plist"
 
     @property
     def trust(self) -> tuple[dict, ...]:
@@ -309,6 +355,7 @@ class FakeModelIntelligence:
 class FakeProcess:
     def __init__(self, pid: int) -> None:
         self.pid = pid
+        self.started = float(pid)
         self._exit: int | None = None
 
     def poll(self) -> int | None:
@@ -348,7 +395,10 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
         replaced = {
             "ProductionLaunchdAdapter": partial(
                 production.ProductionLaunchdAdapter,
-                runner=SimpleNamespace(run=mac.launchctl),
+                runner=SimpleNamespace(run=lambda argv: mac.launchctl(argv)),
+            ),
+            "RecordedRuns": partial(
+                production.RecordedRuns, process_factory=mac.process
             ),
             "SystemSetupPreflight": lambda _paths: mac.preflight,
             "HuggingFaceHubClient": lambda: FakeHub(mac),
@@ -358,7 +408,9 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
             "SubprocessRuntimeProbe": FakeRuntimeProbe,
             "MacOSProcessLauncher": lambda **_options: FakeProcesses(mac),
             "MacOSProcessProbe": lambda: SimpleNamespace(
-                identity=lambda process: ProcessIdentity(process.pid, "test"),
+                identity=lambda process: ProcessIdentity(
+                    process.pid, birth_token(process.started)
+                ),
                 identity_matches=lambda _identity: True,
                 is_ready=lambda _endpoint, _timeout: mac.model_is_loaded(),
             ),
@@ -718,18 +770,24 @@ def test_setup_says_why_a_service_cannot_be_started_now(
     assert mac.requests == 2
 
 
-def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
-    mac: Mac,
-) -> None:
-    mac.setup()
+def end_mlxd_alone(mac: Mac) -> FakeProcess:
+    """End mlxd as if it had not stopped the model process."""
+
     store = OperationalStateStore(mac.paths.state_db)
     runs = store.snapshots("service_run")
     (live,) = (item for item in runs if item["state"] == "ready")
     mac.stop_daemon()
-    # As if mlxd had ended without stopping the model process.
     pid = cast(int, live["pid"])
     process = mac.surviving[pid] = FakeProcess(pid)
     store.put_snapshot({**live, "version": "recovered"})
+    return process
+
+
+def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
+    mac: Mac,
+) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
     shutil.rmtree(mac.home / "hub")
     mac.confirm(mac.preview("supervisor.start"))
     assert process.poll() is None
@@ -1070,6 +1128,7 @@ REMOVAL = [
     "service.drain",
     "service.stop",
     "supervisor.unregister",
+    "launch_agent.remove",
     "client.remove",
     "state.remove",
 ]
@@ -1171,3 +1230,346 @@ def test_removal_after_an_interrupted_removal_and_a_new_setup(
     assert mac.confirm(removal)["state"] == "complete"
     assert not mac.registered
     assert not mac.paths.config_file.exists()
+
+
+NO_CLIENTS = {"selection": {"clients": (), "client_options": {}}}
+
+
+def delete_service_from_config(mac: Mac) -> None:
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    cast(dict, config["services"]).pop(SERVICE)
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+
+
+def test_removal_stops_a_service_deleted_from_the_configuration(mac: Mac) -> None:
+    mac.setup(**NO_CLIENTS)
+    delete_service_from_config(mac)
+    removal = mac.preview("remove")
+    assert ready(removal)[:2] == ["service.drain", "service.stop"]
+
+    result = mac.confirm(removal)
+
+    assert result["state"] == "complete"
+    stopped = result["results"]["service.stop"][SERVICE]
+    assert stopped["run"]["state"] == "stopped"
+    assert not mac.paths.state_dir.exists()
+
+
+def test_removal_stops_a_deleted_service_that_mlxd_did_not_recover(mac: Mac) -> None:
+    mac.setup(**NO_CLIENTS)
+    process = end_mlxd_alone(mac)
+    delete_service_from_config(mac)
+    mac.confirm(mac.preview("supervisor.start"))
+
+    result = mac.confirm(mac.preview("remove"))
+
+    assert result["state"] == "complete"
+    assert process.poll() is not None
+
+
+def test_removal_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    removal = mac.preview("remove")
+    assert ready(removal) == REMOVAL
+
+    result = mac.confirm(removal)
+
+    assert process.poll() is not None
+    assert result["results"]["service.stop"][SERVICE]["already_stopped"] is False
+    assert not mac.paths.state_dir.exists()
+
+
+def test_removal_leaves_a_process_with_a_reused_id_alone(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    process.started += 60
+
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+    assert process.poll() is None
+
+
+def test_removal_keeps_the_record_of_a_process_it_cannot_stop(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    mac.unstoppable = True
+
+    with pytest.raises(ApplicationError, match=r"service\.stop") as raised:
+        mac.confirm(mac.preview("remove"))
+
+    assert raised.value.code == "removal_interrupted"
+    assert f"{SERVICE!r} still runs as PID {process.pid}" in raised.value.message
+    assert mac.paths.state_db.exists()
+    assert mac.paths.config_file.exists()
+
+    mac.unstoppable = False
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+    assert process.poll() is not None
+
+
+def test_removal_looks_for_processes_again_before_it_deletes_records(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    launchctl = mac.launchctl
+
+    def find_process_after_bootout(argv: tuple[str, ...]) -> CommandResult:
+        if argv[1] == "bootout":
+            mac.surviving[1001] = FakeProcess(1001)
+        return launchctl(argv)
+
+    mac.launchctl = find_process_after_bootout
+
+    with pytest.raises(ApplicationError, match=r"state\.remove") as raised:
+        mac.confirm(removal)
+
+    assert f"{SERVICE!r} still runs as PID 1001" in raised.value.message
+    assert mac.paths.state_db.exists()
+
+    # The run is recorded as stopped, but the process is known to run.
+    removal = mac.preview("remove")
+    assert ready(removal) == ["service.drain", "service.stop", "state.remove"]
+    assert mac.confirm(removal)["state"] == "complete"
+    assert mac.surviving[1001].poll() is not None
+
+
+def test_removal_stops_a_process_that_mlxd_could_not_stop(mac: Mac) -> None:
+    mac.setup()
+    # mlxd records the run as stopped even if the process survives.
+    mac.surviving[1001] = FakeProcess(1001)
+    mac.unstoppable = True
+    with pytest.raises(ApplicationError, match=r"service\.stop") as raised:
+        mac.confirm(mac.preview("remove"))
+    assert f"{SERVICE!r} still runs as PID 1001" in raised.value.message
+    assert mac.registered
+
+    mac.unstoppable = False
+    removal = mac.preview("remove")
+    assert ready(removal) == REMOVAL
+    assert mac.confirm(removal)["state"] == "complete"
+
+    assert mac.surviving[1001].poll() is not None
+
+
+def test_supervisor_stop_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    mac.unstoppable = True
+    with pytest.raises(ApplicationError, match=f"PID {process.pid}") as raised:
+        mac.confirm(mac.preview("supervisor.stop"))
+    assert raised.value.code == "service_still_running"
+
+    mac.unstoppable = False
+    result = mac.confirm(mac.preview("supervisor.stop"))
+
+    assert (result["state"], result["already_stopped"]) == ("stopped", False)
+    assert process.poll() is not None
+
+
+@pytest.fixture
+def edited_codex(mac: Mac) -> Path:
+    """Codex settings that the user had before setup and edited after it."""
+
+    codex = mac.home / ".codex/config.toml"
+    codex.parent.mkdir()
+    codex.write_text('model_provider = "original"\n')
+    mac.setup()
+    document = tomlkit.parse(codex.read_text())
+    assert document["model_provider"] != "original"
+    document["model_provider"] = "edited"
+    codex.write_text(tomlkit.dumps(document))
+    return codex
+
+
+def test_removal_keeps_the_records_of_settings_it_skipped(
+    mac: Mac, edited_codex: Path
+) -> None:
+    clients = mac.paths.state_dir / "clients"
+
+    result = mac.confirm(mac.preview("remove"))
+
+    assert result["state"] == "complete"
+    backup = clients / "codex.config.backup"
+    assert result["kept"] == [
+        {
+            "what": "Codex setting model_provider",
+            "path": str(edited_codex),
+            "reason": "mlxctl did not set it back: it changed after mlxctl set it, "
+            "or its client is no longer configured.",
+            "backup_path": str(backup),
+        }
+    ]
+    assert "original" not in json.dumps(result["kept"])
+    assert backup.read_text() == 'model_provider = "original"\n'
+    assert tomlkit.parse(edited_codex.read_text()) == {"model_provider": "edited"}
+    assert "desired_state_retained" not in json.dumps(result)
+    assert list(mac.paths.state_dir.iterdir()) == [clients]
+    assert not list(clients.glob("hindsight*"))
+    assert not mac.paths.config_file.exists()
+
+    again = mac.preview("remove")
+    assert again["kept"] == result["kept"]
+    assert mac.confirm(again)["kept"] == result["kept"]
+    assert backup.exists()
+
+
+def test_setup_after_removal_picks_kept_records_up(
+    mac: Mac, edited_codex: Path
+) -> None:
+    mac.confirm(mac.preview("remove"))
+
+    assert mac.setup()["state"] == "complete"
+    assert mac.confirm(mac.preview("remove"))["kept"] == []
+
+    assert tomlkit.parse(edited_codex.read_text()) == {"model_provider": "original"}
+    assert not mac.paths.state_dir.exists()
+
+
+def test_removal_keeps_a_model_catalog_that_was_edited(mac: Mac) -> None:
+    mac.setup()
+    catalog = mac.paths.state_dir / "clients/codex-model-catalog.json"
+    catalog.write_text("{}")
+
+    (kept,) = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert (kept["what"], kept["path"]) == ("Codex model catalog", str(catalog))
+    assert catalog.read_text() == "{}"
+
+
+def test_removal_names_a_model_catalog_it_cannot_read(
+    mac: Mac, edited_codex: Path
+) -> None:
+    catalog = mac.paths.state_dir / "clients/codex-model-catalog.json"
+    target = catalog.with_suffix(".target")
+    catalog.rename(target)
+    catalog.symlink_to(target)
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    cast(dict, config["clients"]).pop("codex")
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+
+    kept = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert {item["path"] for item in kept[:-1]} == {str(edited_codex)}
+    assert (kept[-1]["what"], kept[-1]["path"], kept[-1]["reason"]) == (
+        "Codex model catalog",
+        str(catalog),
+        "mlxctl cannot read it.",
+    )
+    assert catalog.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "damaged",
+        '{"schema_version": 1, "integration": "codex", "fields": [{"path": ["a"]}]}',
+        '{"schema_version": 1, "integration": "codex", "fields": [1]}',
+        '{"schema_version": 1, "integration": "codex", "fields": [], "catalog": {}}',
+    ],
+    ids=["not JSON", "no config path", "no field", "no catalog path"],
+)
+def test_removal_names_an_ownership_record_it_cannot_read(
+    mac: Mac, content: str
+) -> None:
+    clients = mac.paths.state_dir / "clients"
+    clients.mkdir(parents=True, mode=0o700)
+    record = clients / "codex.ownership.json"
+    record.write_text(content)
+
+    (kept,) = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert kept["path"] == str(record)
+    assert record.exists()
+
+
+@pytest.mark.usefixtures("edited_codex")
+def test_removal_says_in_the_terminal_what_it_kept(mac: Mac) -> None:
+    output = mac.type("remove", "--yes")
+
+    summary = output[output.index("\nKept:\n") :]
+    assert f"Codex setting model_provider: {mac.home}/.codex/config.toml" in summary
+    assert "mlxctl did not set it back" in summary
+    assert f"{mac.paths.state_dir}/clients/codex.config.backup" in summary
+    assert "Kept:" not in mac.type("status")
+
+
+def test_removal_deletes_the_launch_agent_file_that_mlxctl_wrote(mac: Mac) -> None:
+    mac.setup()
+    mac.setup(capacity="long-context")  # registers the Supervisor again
+    assert mac.plist.exists()
+    removal = mac.preview("remove")
+    (step,) = (item for item in removal["steps"] if item["id"] == "launch_agent.remove")
+    assert step["inputs"] == {"path": str(mac.plist)}
+
+    result = mac.confirm(removal)
+
+    assert not mac.plist.exists()
+    assert result["kept"] == []
+
+
+def test_removal_keeps_a_launch_agent_file_from_a_deployment_tool(mac: Mac) -> None:
+    mac.setup()
+    content = mac.plist.read_bytes()
+    mac.confirm(mac.preview("remove"))
+    mac.plist.write_bytes(content)
+    mac.setup()
+
+    removal = mac.preview("remove")
+    assert "launch_agent.remove" not in states(removal)
+    result = mac.confirm(removal)
+
+    (kept,) = result["kept"]
+    assert removal["kept"] == [kept]
+    assert kept == {
+        "what": "LaunchAgent file",
+        "path": str(mac.plist),
+        "reason": "mlxctl has no record that it wrote this file.",
+        "command": f"rm {mac.plist}",
+    }
+    assert mac.plist.read_bytes() == content
+    assert not mac.registered
+    assert mac.preview("remove")["kept"] == [kept]
+
+
+def test_removal_keeps_a_launch_agent_file_that_changes_meanwhile(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    bootout = mac.launchctl
+
+    def edit_after_bootout(argv: tuple[str, ...]) -> CommandResult:
+        result = bootout(argv)
+        if argv[1] == "bootout":
+            mac.plist.write_text("edited")
+        return result
+
+    mac.launchctl = edit_after_bootout
+    result = mac.confirm(removal)
+
+    assert result["results"]["launch_agent.remove"] == {"deleted": False}
+    assert [item["reason"] for item in result["kept"]] == [
+        "It changed after mlxctl wrote it."
+    ]
+    assert mac.plist.read_text() == "edited"
+
+
+def test_removal_says_in_the_terminal_how_to_delete_the_launch_agent_file(
+    mac: Mac,
+) -> None:
+    mac.setup()
+    mac.plist.write_text("edited")
+
+    plan = CliRunner().invoke(
+        build_cli(
+            mac._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+        ),
+        ["remove"],
+        input="n\n",
+    )
+    assert f"To delete it, run: rm {mac.plist}" in plan.output
+    assert mac.registered
+
+    output = mac.type("remove", "--yes")
+
+    summary = output[output.index("\nKept:\n") :]
+    assert f"LaunchAgent file: {mac.plist}" in summary
+    assert f"To delete it, run: rm {mac.plist}" in summary

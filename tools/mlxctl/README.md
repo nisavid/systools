@@ -479,6 +479,48 @@ configuration stay as they are.
 If a request reports `launched_model_unknown`, its Service Run was started by an
 older mlxctl. Run `mlxctl service stop NAME`, then `mlxctl service start NAME`.
 
+## Remove mlxctl
+
+`mlxctl remove` shows its plan, asks you to confirm it, then stops every service,
+unregisters the Supervisor, deletes the LaunchAgent file that mlxctl wrote, takes
+its settings out of your clients, and deletes mlxctl's configuration, state,
+Runtime Installations, and logs. Downloaded models stay in the shared Hugging
+Face cache.
+
+```sh
+mlxctl remove
+```
+
+mlxctl deletes its state only when the process of every recorded Service Run is
+gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
+mlxctl stops it, provided that the process ID, start time, and owner all match
+the record. If it does not stop, or mlxctl cannot tell whether it is still the
+service, removal stops, names the service and process ID, and keeps mlxctl's
+state. Check the process with `ps -p PID`, stop it if it is the service, and run
+`mlxctl remove` again. Each run looks for these processes again.
+
+A Supervisor that you have not restarted since an older mlxctl version keeps
+using the old code. It cannot stop a running service that you deleted from
+`config.toml`, so `mlxctl remove` and `mlxctl supervisor stop` both fail. Put the
+service back in `config.toml` and run `mlxctl remove` again.
+
+Removal ends with a `Kept` list when something stays. A client setting that no
+longer has the value mlxctl set is yours now, so mlxctl leaves it. The list
+names the setting, its file, and the backup of the file from before mlxctl
+changed it. mlxctl keeps the backup and its ownership records in
+`~/.local/state/mlxctl/clients/`. If you run `mlxctl setup` again, it picks them
+up. Otherwise delete that folder when you no longer need the backup.
+
+mlxctl deletes its LaunchAgent file,
+`~/Library/LaunchAgents/io.nisavid.mlxd.plist`, only if it has a record of
+writing it and the file has not changed since. Otherwise the file stays, and the
+`Kept` list gives the `rm` command. That includes every file that an mlxctl
+version without these records installed. If a tool such as chezmoi manages the
+file, remove it there. The Supervisor stays unregistered for now, but macOS may
+register a file that stays again at your next login, without starting `mlxd`.
+
+Then uninstall the command with `uv tool uninstall mlxctl`.
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,
