@@ -33,6 +33,7 @@ from mlxctl.infrastructure.client_integrations import (
     LocalClientIntegrationFactory,
     SamplingProfile,
     kept_client_settings,
+    records_to_remove,
 )
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
@@ -565,9 +566,10 @@ def removal_inventory(
     }
     running = tuple(sorted(active.union(surviving)))
     cache = supply.inventory()
-    kept = kept_items(paths, launchd, removing=config.clients)
+    removing = records_to_remove(paths.state_dir / "clients", config.clients)
+    kept = kept_items(paths, launchd, removing=removing)
     listing = _owned_files(
-        paths, config, run_states, cache, home, kept, removing=config.clients
+        paths, config, run_states, cache, home, kept, removing=removing
     ).listing()
     return RemovalInventory(
         running_services=running,

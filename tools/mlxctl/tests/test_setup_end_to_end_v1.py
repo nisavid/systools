@@ -43,6 +43,7 @@ from mlxctl.infrastructure import (
     production,
     production_host,
 )
+from mlxctl.infrastructure.client_integrations import record_name
 from mlxctl.infrastructure.launchd import CommandResult
 from mlxctl.infrastructure.local_backend import LocalOperationBackend
 from mlxctl.infrastructure.model_intelligence import EvidenceState, TrustSignal
@@ -240,8 +241,11 @@ class Mac:
     def check_written(self, created: set[str]) -> None:
         """Check that removal knows every name that mlxctl wrote in its folders."""
 
+        clients = self.paths.state_dir / "clients"
         files = OwnedFiles(
-            self.paths, services=[SERVICE], removing=["codex", "hindsight"]
+            self.paths,
+            services=[SERVICE],
+            removing={record_name(path.name) for path in clients.glob("*")},
         )
         left = {
             Path(row.folder, name)
@@ -1918,3 +1922,28 @@ def test_removal_keeps_an_adopted_installation_however_often_it_runs(
 
 def fail_to_delete(*_arguments: object) -> None:
     raise OSError("interrupted here")
+
+
+@pytest.mark.parametrize("change", ["another profile", "no record"])
+def test_the_plan_says_which_client_records_removal_will_leave(
+    mac: Mac, change: str
+) -> None:
+    mac.setup()
+    clients = mac.paths.state_dir / "clients"
+    if change == "another profile":
+        config = tomlkit.parse(mac.paths.config_file.read_text())
+        cast(dict, config["clients"])["hindsight"]["profile"] = "another"
+        mac.paths.config_file.write_text(tomlkit.dumps(config))
+    else:
+        (clients / "codex.ownership.json").unlink()
+
+    removal = mac.preview("remove")
+    result = mac.confirm(removal)
+
+    left = {path.name for path in clients.iterdir()}
+    assert left
+    (planned,) = [row for row in removal["stays"] if row["folder"] == str(clients)]
+    assert set(planned["names"]) == left
+    assert removal["kept"] == result["kept"]
+    assert bool(result["kept"]) is (change == "another profile")
+    assert removal["stays"] == result["stays"]

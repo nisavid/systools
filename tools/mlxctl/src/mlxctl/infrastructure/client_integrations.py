@@ -1304,11 +1304,40 @@ def integration_name(file_name: str) -> str:
     return file_name.split(".")[0].split("-")[0]
 
 
+def record_name(file_name: str) -> str:
+    """Name the ownership record that a file in the ownership directory belongs to.
+
+    Codex has one record. Each Hindsight profile has its own.
+    """
+
+    if file_name.startswith("codex-model-catalog."):
+        return "codex"
+    return file_name.removesuffix(".ownership.json").removesuffix(".config.backup")
+
+
+def records_to_remove(
+    ownership_dir: Path, clients: Mapping[str, ClientSettings]
+) -> frozenset[str]:
+    """Name the records that removing the configured clients will work through.
+
+    Removing a client does nothing without its record. For Hindsight it uses only
+    the record of the profile that is configured now.
+    """
+
+    names = {
+        f"hindsight-{settings.profile}" if name == "hindsight" else name
+        for name, settings in clients.items()
+    }
+    return frozenset(
+        name for name in names if (ownership_dir / f"{name}.ownership.json").exists()
+    )
+
+
 def has_client_records(ownership_dir: Path, *, removing: Collection[str] = ()) -> bool:
     """Say whether client settings are left that only these records can undo."""
 
     return any(
-        integration_name(record.name) not in removing
+        record_name(record.name) not in removing
         for record in ownership_dir.glob(_RECORDS)
     )
 
@@ -1320,15 +1349,15 @@ def kept_client_settings(
 
     Removing an integration leaves a setting, and its record, if the setting no
     longer has the value that mlxctl set. An integration that was deleted from
-    the configuration is not removed at all. `removing` names integrations that
-    are still to be removed, so what they will leave is not known yet.
+    the configuration is not removed at all. `removing` names records of integrations
+    that are still to be removed, so what they will leave is not known yet.
     """
 
     kept: list[KeptItem] = []
     for record in sorted(ownership_dir.glob(_RECORDS)):
-        name = integration_name(record.name)
-        if name in removing:
+        if record_name(record.name) in removing:
             continue
+        name = integration_name(record.name)
         try:
             kept.extend(_kept_by_record(record, name))
         except (

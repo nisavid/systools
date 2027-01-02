@@ -29,7 +29,7 @@ from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import OwnedPath, RemovedFolder, StayingItems
 from mlxctl.infrastructure.client_integrations import (
     has_client_records,
-    integration_name,
+    record_name,
 )
 from mlxctl.infrastructure.host_integration import private_socket_ready
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
@@ -404,7 +404,7 @@ class OwnedFiles:
     `services` names the services whose logs mlxctl wrote. `protected` holds paths
     that stay even inside something that mlxctl made. So do the `adopted` paths,
     which only the configuration names. `removing` names client
-    integrations that an earlier step still has to remove. `stopped` says that mlxd
+    records that an earlier step still has to work through. `stopped` says that mlxd
     is known to be gone.
     """
 
@@ -606,7 +606,7 @@ class OwnedFiles:
         if status.st_uid != os.getuid():
             return "Another user owns it."
         if Area.CLIENTS in folder.areas and _CLIENT_FILE_NAME.fullmatch(path.name):
-            if integration_name(path.name) in self._removing:
+            if record_name(path.name) in self._removing:
                 return None
             if self._has_records:
                 return "It belongs to client settings that stay."

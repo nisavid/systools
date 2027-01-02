@@ -552,7 +552,7 @@ def test_client_files_that_an_earlier_step_removes_are_not_called_staying(
         (clients / name).write_text("x")
 
     assert owned(paths, removing=["codex"]).listing().stays == ()
-    assert stays(owned(paths, removing=["hindsight"]))
+    assert stays(owned(paths, removing=["hindsight-a"]))
 
 
 LAYOUTS = {
