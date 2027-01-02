@@ -2,9 +2,9 @@
 
 `repro.py` checks whether `optiq serve` applies the LoRA adapter that each
 request asks for, and no other: when requests overlap, when their prompts begin
-the same way, and with expert streaming. It makes its own tiny models with random
-weights, a tokenizer and two LoRA adapters, so it downloads no model and needs
-little memory.
+the same way, and with expert streaming. It makes its own tiny models with
+random weights, a tokenizer and two LoRA adapters, so it downloads no model and
+needs little memory.
 
 ## Run it
 
@@ -51,10 +51,10 @@ field `adapters` and once with `adapter`, because the server reads both.
 Each case first checks its controls: that the adapters really change the
 answers, that overlapping requests or a reused prompt beginning do not change
 the answers by themselves, and, for case C, that the server log says the experts
-are streamed. If a control fails, the result is `inconclusive`. So is case C when
-a request with an adapter makes the server load the model again without
-streaming, and case B when the server does not report that it reused cached
-prompt tokens.
+are streamed. If a control fails, the result is `inconclusive`. So is case C
+when a request with an adapter makes the server load the model again without
+streaming. For case B, one control is that the server reports reused prompt
+tokens when all four requests name the same adapter.
 
 ### About case C
 
@@ -63,14 +63,16 @@ In `mlx-optiq` 0.9.6, the docstring of `install_streaming_experts` in
 requested, which streaming does not support". So the two are not meant to work
 together. From reading the code, though, the server seems to accept
 `--stream-experts on` and `--adapter` together, accept a request that names an
-adapter, and answer it without the adapter and without an error. Case C checks
-whether that happens. A clear error, at startup or for the request, would also
-solve it.
+adapter, and answer it without the adapter and without an error. One form of
+request seems to differ: when the adapter is named in `adapters` and `model` is
+the path given to `--model` (`--send-model`), the server seems to load the model
+again without streaming and to use the adapter. Case C checks what happens. A
+clear error, at startup or for the request, would also solve it.
 
 ## Results
 
 The script prints a table with `reproduced`, `not reproduced` or `inconclusive`
 for each case and field, and the expected and observed answers side by side. It
 also writes `summary.md`, `results.json` and the log of every server to
-`optiq-adapter-results/`, and updates the first two after every case. The exit status is 0 whatever the result is, and not 0
-only if the script itself fails.
+`optiq-adapter-results/`, and updates the first two after every case. The exit
+status is 0 whatever the result is, and not 0 only if the script itself fails.
