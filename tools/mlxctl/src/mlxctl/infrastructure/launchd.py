@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import plistlib
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -12,6 +14,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+from mlxctl.application.setup import KeptItem
 
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
 _PID = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
@@ -45,6 +49,22 @@ class CommandRunner(Protocol):
     def run(self, argv: Sequence[str]) -> CommandResult: ...
 
 
+class InstallationRecord(Protocol):
+    """Remember which plist content mlxctl wrote, and where."""
+
+    def digest(self, path: Path) -> str | None: ...
+
+    def record(self, path: Path, digest: str | None) -> None: ...
+
+
+class _NoInstallationRecord:
+    def digest(self, path: Path) -> str | None:
+        return None
+
+    def record(self, path: Path, digest: str | None) -> None:
+        pass
+
+
 class SubprocessCommandRunner:
     """Execute exact argv directly, never through a shell."""
 
@@ -70,6 +90,7 @@ class LaunchdAdapter:
         plist_path: str | Path,
         runner: CommandRunner | None = None,
         uid: int | None = None,
+        installation_record: InstallationRecord | None = None,
     ) -> None:
         effective_uid = os.getuid() if uid is None else uid
         arguments = tuple(program_arguments)
@@ -101,6 +122,7 @@ class LaunchdAdapter:
         self._plist_path = path
         self._runner = runner or SubprocessCommandRunner()
         self._uid = effective_uid
+        self._record = installation_record or _NoInstallationRecord()
 
     @property
     def domain(self) -> str:
@@ -126,7 +148,11 @@ class LaunchdAdapter:
         )
 
     def install(self) -> Path:
-        """Atomically install a private user-owned plist without following links."""
+        """Atomically install a private user-owned plist without following links.
+
+        Another tool may have installed the plist. So only a plist that replaces
+        nothing, or one that mlxctl wrote, is recorded as written by mlxctl.
+        """
 
         parent = self._plist_path.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -160,6 +186,16 @@ class LaunchdAdapter:
                     "LaunchAgent plist is not owned by the target user"
                 )
 
+        payload = self.preview()
+        digest = hashlib.sha256(payload).hexdigest()
+        found, _ = self._installed()
+        owned = found is None or found == self._record.digest(self._plist_path)
+        if not owned and found == digest:
+            return self._plist_path
+        if not owned:
+            # An older record may match what is written now, so end it first.
+            self._record.record(self._plist_path, None)
+
         descriptor, temporary_name = tempfile.mkstemp(
             dir=parent, prefix=f".{self._label}.", suffix=".tmp"
         )
@@ -167,7 +203,7 @@ class LaunchdAdapter:
         try:
             os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(self.preview())
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self._plist_path)
@@ -179,7 +215,65 @@ class LaunchdAdapter:
                 os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
+        if owned:
+            self._record.record(self._plist_path, digest)
         return self._plist_path
+
+    def owned_plist(self) -> Path | None:
+        """Return the installed plist if it is still the one mlxctl recorded."""
+
+        found, _ = self._installed()
+        if found is None or found != self._record.digest(self._plist_path):
+            return None
+        return self._plist_path
+
+    def delete_owned_plist(self) -> bool:
+        """Delete the installed plist only if it is still the recorded one."""
+
+        found, identity = self._installed()
+        if found is None or found != self._record.digest(self._plist_path):
+            return False
+        current = self._plist_path.lstat()
+        if (current.st_dev, current.st_ino) != identity:
+            return False
+        self._plist_path.unlink()
+        return True
+
+    def kept_plist(self) -> KeptItem | None:
+        """Describe an installed plist that mlxctl must not delete."""
+
+        if not os.path.lexists(self._plist_path) or self.owned_plist() is not None:
+            return None
+        found, _ = self._installed()
+        if not found:
+            reason = "It is a link, or not a regular file that you own."
+        elif self._record.digest(self._plist_path) is None:
+            reason = "mlxctl has no record that it wrote this file."
+        else:
+            reason = "It changed after mlxctl wrote it."
+        return KeptItem(
+            "LaunchAgent file",
+            str(self._plist_path),
+            reason,
+            command=shlex.join(("rm", str(self._plist_path))),
+        )
+
+    def _installed(self) -> tuple[str | None, tuple[int, int]]:
+        """Hash the installed plist: None if absent, empty if not a plain file."""
+
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            descriptor = os.open(self._plist_path, flags)
+        except FileNotFoundError:
+            return None, (0, 0)
+        except OSError:
+            return "", (0, 0)
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != self._uid:
+                return "", (0, 0)
+            content = hashlib.sha256(stream.read()).hexdigest()
+        return content, (metadata.st_dev, metadata.st_ino)
 
     def register(self) -> LaunchdStatus:
         """Register the LaunchAgent without activating mlxd."""

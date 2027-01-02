@@ -32,6 +32,7 @@ _ALWAYS_RUN = frozenset({"service.start", "verify.request"})
 _UNDONE_BY = {
     "client.remove": ("client.configure",),
     "supervisor.unregister": ("supervisor.activate",),
+    "launch_agent.remove": ("supervisor.activate",),
     "state.remove": (
         "gateway.configure",
         "supervisor.activate",
@@ -441,12 +442,14 @@ class KeptItem:
     path: str
     reason: str
     backup_path: str | None = None
+    command: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RemovalInventory:
     running_services: tuple[str, ...] = ()
     registered: bool = False
+    launch_agent: str | None = None
     client_integrations: tuple[str, ...] = ()
     product_owned_paths: tuple[str, ...] = ()
     product_owned_bytes: int = 0
@@ -762,6 +765,14 @@ class SetupPlanner:
             )
         if inventory.registered:
             specs.append(("supervisor.unregister", "Unregister the Supervisor", {}))
+        if inventory.launch_agent is not None:
+            specs.append(
+                (
+                    "launch_agent.remove",
+                    "Delete the LaunchAgent file that mlxctl wrote",
+                    {"path": inventory.launch_agent},
+                )
+            )
         if inventory.client_integrations:
             specs.append(
                 (

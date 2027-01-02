@@ -260,8 +260,12 @@ class SetupOperationPort:
             return preview
         self._assert_plan_identity(parameters, preview)
         results: dict[str, object] = {}
+        kept: list[dict[str, object]] = []
 
         def execute_step(step: PlanStep) -> SetupEvidence:
+            if step.id == "state.remove":
+                # Why something stays is known only from the state deleted here.
+                kept.extend(_kept(self._kept_after_removal()))
             result = self._execute_removal_step(step)
             results[step.id] = result
             return SetupEvidence.complete(step, _json({"result": result}))
@@ -276,13 +280,15 @@ class SetupOperationPort:
                 str(error),
                 next_actions=("mlxctl remove",),
             ) from error
+        if "state.remove" not in results:
+            kept.extend(_kept(self._kept_after_removal()))
         return {
             **preview,
             "state": "complete",
             "complete": execution.complete,
             "results": _plain(results),
             "evidence": [_plain(item) for item in execution.evidence],
-            "kept": _kept(self._kept_after_removal()),
+            "kept": kept,
         }
 
     def _setup_plan(self, parameters: Mapping[str, object]) -> SetupPlan:
@@ -571,6 +577,8 @@ class SetupOperationPort:
             return self._supervisor.execute(
                 "supervisor.unregister", {"confirmed": True}
             )
+        if step.id == "launch_agent.remove":
+            return self._supervisor.execute("launch_agent.remove", {"confirmed": True})
         if step.id == "client.remove":
             results = {}
             for client in _strings(step.inputs.get("clients", ())):

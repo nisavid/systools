@@ -356,10 +356,12 @@ def _render_kept(value: Mapping[str, object]) -> None:
             continue
         typer.echo("\nKept:")
         for item in kept:
-            typer.echo(f"  {item['what']} in {item['path']}")
+            typer.echo(f"  {item['what']}: {item['path']}")
             typer.echo(f"    {item['reason']}")
             if "backup_path" in item:
                 typer.echo(f"    Backup of the original file: {item['backup_path']}")
+            if "command" in item:
+                typer.echo(f"    To delete it, run: {item['command']}")
 
 
 def _render_error(error: ApplicationError, *, json_output: bool) -> None:

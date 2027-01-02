@@ -8,7 +8,8 @@ import plistlib
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -25,7 +26,7 @@ from mlxctl.application.config_schema import (
     validate_config,
 )
 from mlxctl.application.dispatch import ApplicationError
-from mlxctl.application.setup import RemovalInventory, SetupPreflight
+from mlxctl.application.setup import KeptItem, RemovalInventory, SetupPreflight
 from mlxctl.infrastructure.client_integrations import (
     ClientConfiguration,
     CodexModelMetadata,
@@ -113,6 +114,36 @@ class ProductionLaunchdAdapter(LaunchdAdapter):
         finally:
             os.close(descriptor)
         return super().install()
+
+
+class LaunchAgentRecord:
+    """Keep the digest of the LaunchAgent plist in operational state."""
+
+    def __init__(
+        self,
+        state_store: OperationalStateStore,
+        *,
+        clock: Callable[[], int] = time.time_ns,
+    ) -> None:
+        self._state_store = state_store
+        self._clock = clock
+
+    def digest(self, path: Path) -> str | None:
+        latest = None
+        for snapshot in self._state_store.snapshots("launch_agent"):
+            if snapshot["id"] == str(path):
+                latest = snapshot.get("sha256")
+        return latest if isinstance(latest, str) else None
+
+    def record(self, path: Path, digest: str | None) -> None:
+        self._state_store.put_snapshot(
+            {
+                "kind": "launch_agent",
+                "id": str(path),
+                "version": self._clock(),
+                "sha256": digest,
+            }
+        )
 
 
 class OwnedStateRemover:
@@ -502,6 +533,18 @@ def client_request(
     return dict(value)
 
 
+def kept_items(
+    paths: MlxctlPaths, launchd: LaunchdAdapter, *, removing: Collection[str] = ()
+) -> tuple[KeptItem, ...]:
+    """List what removal leaves, apart from clients that are still to be removed."""
+
+    plist = launchd.kept_plist()
+    return (
+        *((plist,) if plist is not None else ()),
+        *kept_client_settings(paths.state_dir / "clients", removing=removing),
+    )
+
+
 def removal_inventory(
     paths: MlxctlPaths,
     launchd: LaunchdAdapter,
@@ -536,13 +579,14 @@ def removal_inventory(
     return RemovalInventory(
         running_services=running,
         registered=launchd.status().registered,
+        launch_agent=str(plist) if (plist := launchd.owned_plist()) else None,
         client_integrations=tuple(sorted(config.clients)),
         product_owned_paths=owned,
         product_owned_bytes=sum(tree_size(Path(path)) for path in owned),
         shared_cache_paths=tuple(str(item.snapshot_path) for item in cache.revisions),
         shared_cache_bytes=sum(item.size_on_disk for item in cache.revisions),
         unrelated_settings=(str(home / ".codex"), str(home / ".hindsight")),
-        kept=kept_client_settings(paths.state_dir / "clients", removing=config.clients),
+        kept=kept_items(paths, launchd, removing=config.clients),
     )
 
 

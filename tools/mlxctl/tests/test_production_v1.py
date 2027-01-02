@@ -107,6 +107,12 @@ class _Launchd:
     def status(self):
         return _LaunchdStatus(self.running, self.registered)
 
+    def owned_plist(self):
+        return None
+
+    def kept_plist(self):
+        return None
+
     def bootout(self):
         self.bootout_calls += 1
         self.running = False

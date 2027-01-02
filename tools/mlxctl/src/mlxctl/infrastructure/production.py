@@ -26,7 +26,6 @@ from mlxctl.application.setup import (
     RecommendedProfile,
     SetupPlanner,
 )
-from mlxctl.infrastructure.client_integrations import kept_client_settings
 from mlxctl.infrastructure.composition import (
     ApplicationComposition,
     compose_application,
@@ -41,7 +40,7 @@ from mlxctl.infrastructure.host_integration import (
     LaunchdSupervisorActivator,
     private_socket_ready,
 )
-from mlxctl.infrastructure.launchd import LaunchdAdapter
+from mlxctl.infrastructure.launchd import InstallationRecord, LaunchdAdapter
 from mlxctl.infrastructure.model_intelligence import (
     HuggingFaceModelRepository,
     ModelIntelligence,
@@ -62,12 +61,14 @@ from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production_host import (
     AbsoluteUvRunner,
     GatewayVerificationPort,
+    LaunchAgentRecord,
     OwnedStateRemover,
     ProductionLaunchdAdapter,
     SystemSetupPreflight,
     client_port,
     configured_model_installations,
     default_sampling,
+    kept_items,
     plain,
     planned_client_table,
     removal_inventory,
@@ -373,6 +374,8 @@ class _SetupSupervisorOwner:
             if status.registered:
                 status = self._launchd.bootout()
             return plain(status)
+        if operation == "launch_agent.remove":
+            return {"deleted": self._launchd.delete_owned_plist()}
         if operation in {"service.drain", "service.stop"}:
             return self._wind_down(operation, parameters)
         elif operation == "supervisor.start":
@@ -422,10 +425,12 @@ def compose_local(
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     executable = (executable or Path(sys.executable)).expanduser().absolute()
+    state_store = OperationalStateStore(paths.state_db)
     launchd = make_launchd(
         executable=executable,
         home=resolved_home,
         supervisor_log=paths.log_dir / "supervisor.log",
+        installation_record=LaunchAgentRecord(state_store),
     )
     activator = LaunchdSupervisorActivator(
         launchd, paths.control_socket, timeout_seconds=30.0
@@ -436,7 +441,6 @@ def compose_local(
     activating_remote = _ActivatingOperationOwner(activator, remote)
     hub_supply = ModelSupply(HuggingFaceHubClient())
     config_store = ConfigStore(paths.config_file, validate_config)
-    state_store = OperationalStateStore(paths.state_db)
     intelligence = ModelIntelligence(
         HuggingFaceModelRepository(), PsutilMachineInventory()
     )
@@ -471,7 +475,7 @@ def compose_local(
         removal_inventory=lambda: removal_inventory(
             paths, launchd, config_store, hub_supply, resolved_home
         ),
-        kept_after_removal=partial(kept_client_settings, paths.state_dir / "clients"),
+        kept_after_removal=partial(kept_items, paths, launchd),
         desired_state=SetupDesiredState(
             config_store,
             state_store,
@@ -695,7 +699,11 @@ def compose_daemon(
 
 
 def make_launchd(
-    *, executable: Path, home: Path, supervisor_log: Path | None = None
+    *,
+    executable: Path,
+    home: Path,
+    supervisor_log: Path | None = None,
+    installation_record: InstallationRecord | None = None,
 ) -> LaunchdAdapter:
     """Describe mlxd as a registered-but-inactive per-user LaunchAgent."""
 
@@ -704,6 +712,7 @@ def make_launchd(
         program_arguments=(str(executable), "-m", "mlxctl.entrypoints", "daemon"),
         plist_path=home / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist",
         supervisor_log=supervisor_log or home / "Library/Logs/mlxctl/supervisor.log",
+        installation_record=installation_record,
     )
 
 

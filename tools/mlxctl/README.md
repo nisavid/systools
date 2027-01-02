@@ -430,9 +430,10 @@ Then run `mlxctl service start NAME`. If guided setup sent you here, run
 ## Remove mlxctl
 
 `mlxctl remove` shows its plan, asks you to confirm it, then stops every service,
-unregisters the Supervisor, takes its settings out of your clients, and deletes
-mlxctl's configuration, state, Runtime Installations, and logs. Downloaded
-models stay in the shared Hugging Face cache.
+unregisters the Supervisor, deletes the LaunchAgent file that mlxctl wrote, takes
+its settings out of your clients, and deletes mlxctl's configuration, state,
+Runtime Installations, and logs. Downloaded models stay in the shared Hugging
+Face cache.
 
 ```sh
 mlxctl remove
@@ -451,6 +452,14 @@ names the setting, its file, and the backup of the file from before mlxctl
 changed it. mlxctl keeps the backup and its ownership records in
 `~/.local/state/mlxctl/clients/`. If you run `mlxctl setup` again, it picks them
 up. Otherwise delete that folder when you no longer need the backup.
+
+mlxctl deletes its LaunchAgent file,
+`~/Library/LaunchAgents/io.nisavid.mlxd.plist`, only if it has a record of
+writing it and the file has not changed since. Otherwise the file stays, and the
+`Kept` list gives the `rm` command. That includes every file that an mlxctl
+version without these records installed. If a tool such as chezmoi manages the
+file, remove it there. The Supervisor stays unregistered for now, but macOS may
+register a file that stays again at your next login, without starting `mlxd`.
 
 Then uninstall the command with `uv tool uninstall mlxctl`.
 

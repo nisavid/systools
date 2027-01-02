@@ -190,6 +190,10 @@ class Mac:
             stream.write(text)
 
     @property
+    def plist(self) -> Path:
+        return self.home / "Library/LaunchAgents/io.nisavid.mlxd.plist"
+
+    @property
     def trust(self) -> tuple[dict, ...]:
         return OperationalStateStore(self.paths.state_db).snapshots("trust")
 
@@ -391,7 +395,7 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
         replaced = {
             "ProductionLaunchdAdapter": partial(
                 production.ProductionLaunchdAdapter,
-                runner=SimpleNamespace(run=mac.launchctl),
+                runner=SimpleNamespace(run=lambda argv: mac.launchctl(argv)),
             ),
             "RecordedRuns": partial(
                 production.RecordedRuns, process_factory=mac.process
@@ -1124,6 +1128,7 @@ REMOVAL = [
     "service.drain",
     "service.stop",
     "supervisor.unregister",
+    "launch_agent.remove",
     "client.remove",
     "state.remove",
 ]
@@ -1420,7 +1425,89 @@ def test_removal_says_in_the_terminal_what_it_kept(mac: Mac) -> None:
     output = mac.type("remove", "--yes")
 
     summary = output[output.index("\nKept:\n") :]
-    assert f"Codex setting model_provider in {mac.home}/.codex/config.toml" in summary
+    assert f"Codex setting model_provider: {mac.home}/.codex/config.toml" in summary
     assert "mlxctl did not set it back" in summary
     assert f"{mac.paths.state_dir}/clients/codex.config.backup" in summary
     assert "Kept:" not in mac.type("status")
+
+
+def test_removal_deletes_the_launch_agent_file_that_mlxctl_wrote(mac: Mac) -> None:
+    mac.setup()
+    mac.setup(capacity="long-context")  # registers the Supervisor again
+    assert mac.plist.exists()
+    removal = mac.preview("remove")
+    (step,) = (item for item in removal["steps"] if item["id"] == "launch_agent.remove")
+    assert step["inputs"] == {"path": str(mac.plist)}
+
+    result = mac.confirm(removal)
+
+    assert not mac.plist.exists()
+    assert result["kept"] == []
+
+
+def test_removal_keeps_a_launch_agent_file_from_a_deployment_tool(mac: Mac) -> None:
+    mac.setup()
+    content = mac.plist.read_bytes()
+    mac.confirm(mac.preview("remove"))
+    mac.plist.write_bytes(content)
+    mac.setup()
+
+    removal = mac.preview("remove")
+    assert "launch_agent.remove" not in states(removal)
+    result = mac.confirm(removal)
+
+    (kept,) = result["kept"]
+    assert removal["kept"] == [kept]
+    assert kept == {
+        "what": "LaunchAgent file",
+        "path": str(mac.plist),
+        "reason": "mlxctl has no record that it wrote this file.",
+        "command": f"rm {mac.plist}",
+    }
+    assert mac.plist.read_bytes() == content
+    assert not mac.registered
+    assert mac.preview("remove")["kept"] == [kept]
+
+
+def test_removal_keeps_a_launch_agent_file_that_changes_meanwhile(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    bootout = mac.launchctl
+
+    def edit_after_bootout(argv: tuple[str, ...]) -> CommandResult:
+        result = bootout(argv)
+        if argv[1] == "bootout":
+            mac.plist.write_text("edited")
+        return result
+
+    mac.launchctl = edit_after_bootout
+    result = mac.confirm(removal)
+
+    assert result["results"]["launch_agent.remove"] == {"deleted": False}
+    assert [item["reason"] for item in result["kept"]] == [
+        "It changed after mlxctl wrote it."
+    ]
+    assert mac.plist.read_text() == "edited"
+
+
+def test_removal_says_in_the_terminal_how_to_delete_the_launch_agent_file(
+    mac: Mac,
+) -> None:
+    mac.setup()
+    mac.plist.write_text("edited")
+
+    plan = CliRunner().invoke(
+        build_cli(
+            mac._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+        ),
+        ["remove"],
+        input="n\n",
+    )
+    assert f"To delete it, run: rm {mac.plist}" in plan.output
+    assert mac.registered
+
+    output = mac.type("remove", "--yes")
+
+    summary = output[output.index("\nKept:\n") :]
+    assert f"LaunchAgent file: {mac.plist}" in summary
+    assert f"To delete it, run: rm {mac.plist}" in summary
