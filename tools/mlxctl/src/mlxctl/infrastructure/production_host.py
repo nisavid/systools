@@ -633,6 +633,7 @@ def _refuse_adopted_overlap(paths: MlxctlPaths, config: MlxctlConfig) -> None:
     """Refuse removal while an adopted path is in or around mlxctl's folders.
 
     Only the configuration says that the path is adopted, and removal deletes that.
+    A path that is missing counts too, because it may only be out of reach for now.
     """
 
     adopted = (
@@ -648,8 +649,7 @@ def _refuse_adopted_overlap(paths: MlxctlPaths, config: MlxctlConfig) -> None:
         ),
     )
     for command, name, path in adopted:
-        # Once the user has moved it away, there is nothing left to keep.
-        if not path or not os.path.lexists(path):
+        if not path:
             continue
         overlap = Protection((Path(path),))
         for folder in paths.owned_dirs:
@@ -660,11 +660,11 @@ def _refuse_adopted_overlap(paths: MlxctlPaths, config: MlxctlConfig) -> None:
                 "adopted_path",
                 f"{path} is adopted, and it is, is in, or holds mlxctl's folder "
                 f"{folder}. mlxctl changed nothing. If it is in that folder and you "
-                "want to keep it, move it out. Otherwise unregister it: for each "
+                "want to keep it, first move it out. Then unregister it: for each "
                 "service that uses it, run `mlxctl client remove` for the clients of "
                 "that service and then `mlxctl service remove`. Then run "
-                f"`{unregister}`. mlxctl may then delete it if it is in that folder. "
-                "Then run `mlxctl remove` again.",
+                f"`{unregister}`. Then run `mlxctl remove` again. It may delete what is "
+                "still in that folder.",
                 next_actions=(unregister, "mlxctl remove"),
             )
 

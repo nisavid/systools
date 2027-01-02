@@ -1978,15 +1978,55 @@ def test_an_adopted_folder_can_be_moved_out_for_removal(mac: Mac, kind: str) -> 
     path.mkdir()
     mac.users = {path, mac.paths.runtime_dir}
     (path / "weights").write_text("x")
-    adopt(mac, kind, path)
-    with pytest.raises(ApplicationError, match="move it out"):
+    name = adopt(mac, kind, path)
+    with pytest.raises(ApplicationError, match="first move it out"):
         mac.preview("remove")
 
     path.rename(mac.home / "mine")
+    # It could also be on a volume that is not mounted now, so it still counts.
+    with pytest.raises(ApplicationError, match="first move it out"):
+        mac.preview("remove")
+    command = ["model", "uninstall"] if kind == "model" else ["runtime", "remove"]
+    mac.type(*command, name, "--yes")
     mac.confirm(mac.preview("remove"))
 
     assert not mac.paths.config_dir.exists()
     assert (mac.home / "mine/weights").read_text() == "x"
+
+
+@pytest.mark.parametrize("kind", ["model", "runtime"])
+@pytest.mark.parametrize("hidden", ["data folder away", "parent locked"])
+def test_removal_stops_for_an_adopted_path_that_is_out_of_reach(
+    mac: Mac, kind: str, hidden: str
+) -> None:
+    mac.setup()
+    parent = mac.paths.runtime_dir / BUNDLE / "more"
+    path = parent / "mine"
+    path.mkdir(parents=True)
+    (path / "weights").write_text("x")
+    adopt(mac, kind, path)
+    away = mac.home / "away"
+    if hidden == "parent locked":
+        parent.chmod(0)
+    else:
+        mac.stop_daemon()
+        mac.paths.data_dir.rename(away)
+
+    try:
+        with pytest.raises(ApplicationError) as raised:
+            mac.preview("remove")
+    finally:
+        if hidden == "parent locked":
+            parent.chmod(0o700)
+        else:
+            shutil.rmtree(mac.paths.data_dir)
+            away.rename(mac.paths.data_dir)
+
+    assert raised.value.code == "adopted_path"
+    assert mac.paths.config_file.exists()
+    with pytest.raises(ApplicationError, match="is adopted"):
+        mac.preview("remove")
+    assert (path / "weights").read_text() == "x"
 
 
 def test_setup_works_after_a_removal_with_adopted_paths(
