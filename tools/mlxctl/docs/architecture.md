@@ -139,9 +139,21 @@ findings or integrity failures.
 ## Gateway
 
 The Gateway is a Starlette ASGI application served inside `mlxd`. A
-lifespan-managed HTTPX client streams requests and responses without buffering
-model output. The Gateway binds only to configured loopback addresses and
+lifespan-managed HTTPX client forwards streamed responses event by event, without
+buffering the whole reply. The Gateway binds only to configured loopback addresses and
 routes the OpenAI-compatible `model` field by Inference Service name.
+
+The Gateway sends each request with the model its Service Run was launched with,
+and puts the service's name back in the `model` field of JSON responses and
+streamed events, including `response.model`. Where an upstream error contains
+the launched model, the Gateway replaces it with the service's name and leaves
+the rest of the error text as it was. The Supervisor records the launched model
+with the Service Run, so a recovered run receives the same model. A run recorded
+without one gets no requests until it is restarted.
+
+A request never changes what a server has loaded. The Gateway refuses a request
+that sets `adapters`, `adapter`, `adapter_path`, or `draft_model`, removes those
+fields when they are null, and always sends a body it has serialized itself.
 
 Each Service Run receives a private dynamic Upstream Endpoint. The Gateway
 stays healthy when an upstream fails, reports per-service readiness through
@@ -156,8 +168,8 @@ fields with that profile's values. This makes the complete request policy
 explicit even when a client cannot express the model profile natively. Runtime
 acceptance still has to prove that the selected inference-engine path honors
 those values. The ordinary
-`/v1` endpoints remain unmodified OpenAI-compatible routes for unmanaged
-clients.
+`/v1` endpoints apply no profile and leave generation fields as the client sent
+them.
 
 Request telemetry records admission, completion, active-request counts, and
 service correlation. Lifecycle and pressure telemetry record state transitions.

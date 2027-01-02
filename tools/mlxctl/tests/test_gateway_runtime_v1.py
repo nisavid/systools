@@ -46,7 +46,12 @@ class TestGatewayRuntime:
         )
         self.gateway.start()
         self.gateway.start()
-        self.gateway.set_route("coding", "ready", "http://127.0.0.1:49152")
+        self.gateway.set_route(
+            "coding", "ready", "http://127.0.0.1:49152", launched_model="/launched"
+        )
+        self.gateway.describe_route(
+            GatewayRoute("coding", "stopped", model="qwen", runtime="optiq")
+        )
 
         route = self.gateway.resolve("coding")
         assert route is not None
@@ -54,6 +59,12 @@ class TestGatewayRuntime:
         assert route.model == "qwen"
         assert route.runtime == "optiq"
         assert route.endpoint == "http://127.0.0.1:49152"
+        assert route.launched_model == "/launched"
+
+        self.gateway.set_route("coding", "stopped", None)
+        stopped = self.gateway.resolve("coding")
+        assert stopped is not None
+        assert stopped.launched_model is None
 
         self.gateway.stop(1)
         assert not (self.server.started and not self.server.should_exit)

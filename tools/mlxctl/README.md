@@ -243,7 +243,24 @@ mlxctl service create assistant \
 Run several services by giving each a different service name and route. Their
 runtime processes receive private dynamic upstream ports; clients continue to
 use the one Gateway port and select a route through the request's `model`
-field.
+field. Responses name the service in `model` too.
+
+A request through the Gateway never changes what a server has loaded. The
+Gateway does not forward a request's query string, and it answers a request
+that sets `adapters`, `adapter`, `adapter_path`, or `draft_model` with a 400
+error. Set a draft model in the service's launch options instead. Adapters depend
+on the runtime:
+
+- **mlx-lm 0.31.3** does not apply an adapter set in the launch options.
+- **mlx-vlm 0.6.4** applies an adapter set in the launch options.
+- **OptiQ** applies an adapter set in the launch options when there is exactly
+  one. With two or more, a request through the Gateway cannot pick one.
+
+To use several adapters with OptiQ, set up one service for each. Send chat
+requests to such a service, not Responses requests, which do not get the
+adapter applied for them. OptiQ also does not apply adapters when it streams
+experts, so set `stream_experts` to `false` for a service with an adapter;
+the model then has to fit in memory.
 
 ```sh
 mlxctl service start assistant
@@ -439,6 +456,28 @@ mlxctl supervisor stop
 uv tool install --reinstall ./tools/mlxctl
 mlxctl service start NAME
 ```
+
+### Requests that fail while the service is ready
+
+mlxctl versions before this fix sent the service's name to the runtime server as
+the model. `mlx_lm` and `mlx_vlm` services then answer requests with an error,
+and so do OptiQ services that set `allow_model_switch` or `models_dir`.
+
+Stop the running Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop` asks you to confirm, so run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+uv tool install --reinstall ./tools/mlxctl
+mlxctl service start NAME
+```
+
+Start each service you use. Your services, their settings, and your client
+configuration stay as they are.
+
+If a request reports `launched_model_unknown`, its Service Run was started by an
+older mlxctl. Run `mlxctl service stop NAME`, then `mlxctl service start NAME`.
 
 ## Understand the resource model
 
