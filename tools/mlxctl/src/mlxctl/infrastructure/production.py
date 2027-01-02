@@ -393,17 +393,21 @@ class _SetupSupervisorOwner:
     def _wind_down(
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]:
+        answer: Mapping[str, object] | None = None
         if self._launchd.status().running or private_socket_ready(self._control_socket):
             try:
-                return self._remote.execute(operation, parameters)
+                answer = self._remote.execute(operation, parameters)
             except ApplicationError as error:
                 # mlxd restarted after the service was deleted from the
                 # configuration, so it did not take the service's run over.
                 if error.code != "resource_not_found":
                     raise
         if operation == "service.drain":
-            return {"state": "drained"}  # no Gateway sends it requests
-        return self._runs.stop(str(parameters["resource"]))
+            # Without an answer, no Gateway sends the service requests.
+            return {"state": "drained"} if answer is None else answer
+        # mlxd calls a run stopped even if its process survived, so look again.
+        stopped = self._runs.stop(str(parameters["resource"]))
+        return stopped if answer is None else answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,7 +477,12 @@ def compose_local(
         verifier=GatewayVerificationPort(credential),
         evidence=OperationalSetupEvidenceStore(state_store),
         removal_inventory=lambda: removal_inventory(
-            paths, launchd, config_store, hub_supply, resolved_home
+            paths,
+            launchd,
+            config_store,
+            hub_supply,
+            resolved_home,
+            surviving=runs.running_services(),
         ),
         kept_after_removal=partial(kept_items, paths, launchd),
         desired_state=SetupDesiredState(

@@ -1310,17 +1310,45 @@ def test_removal_keeps_the_record_of_a_process_it_cannot_stop(mac: Mac) -> None:
 
 def test_removal_looks_for_processes_again_before_it_deletes_records(mac: Mac) -> None:
     mac.setup()
-    # mlxd records the run as stopped even if the process survives.
-    mac.surviving[1001] = FakeProcess(1001)
     removal = mac.preview("remove")
+    launchctl = mac.launchctl
+
+    def find_process_after_bootout(argv: tuple[str, ...]) -> CommandResult:
+        if argv[1] == "bootout":
+            mac.surviving[1001] = FakeProcess(1001)
+        return launchctl(argv)
+
+    mac.launchctl = find_process_after_bootout
 
     with pytest.raises(ApplicationError, match=r"state\.remove") as raised:
         mac.confirm(removal)
 
     assert f"{SERVICE!r} still runs as PID 1001" in raised.value.message
     assert mac.paths.state_db.exists()
-    mac.surviving.clear()
-    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+    # The run is recorded as stopped, but the process is known to run.
+    removal = mac.preview("remove")
+    assert ready(removal) == ["service.drain", "service.stop", "state.remove"]
+    assert mac.confirm(removal)["state"] == "complete"
+    assert mac.surviving[1001].poll() is not None
+
+
+def test_removal_stops_a_process_that_mlxd_could_not_stop(mac: Mac) -> None:
+    mac.setup()
+    # mlxd records the run as stopped even if the process survives.
+    mac.surviving[1001] = FakeProcess(1001)
+    mac.unstoppable = True
+    with pytest.raises(ApplicationError, match=r"service\.stop") as raised:
+        mac.confirm(mac.preview("remove"))
+    assert f"{SERVICE!r} still runs as PID 1001" in raised.value.message
+    assert mac.registered
+
+    mac.unstoppable = False
+    removal = mac.preview("remove")
+    assert ready(removal) == REMOVAL
+    assert mac.confirm(removal)["state"] == "complete"
+
+    assert mac.surviving[1001].poll() is not None
 
 
 def test_supervisor_stop_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:

@@ -63,7 +63,8 @@ from what is left.
 
 - `mlxd` stops its own Service Runs. If `mlxd` is down, or restarted after a
   running service was deleted from `config.toml`, mlxctl stops the recorded
-  process itself. Before each signal it checks the process ID, the start time,
+  process itself. It does the same when a process is still there after `mlxd`
+  recorded its run as stopped, also when removal is run again. Before each signal it checks the process ID, the start time,
   and that the current user owns the process.
 - Before it deletes state, mlxctl waits up to 30 seconds for `mlxd` to close its
   control socket, then checks the process of every recorded Service Run again.

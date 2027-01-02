@@ -228,8 +228,13 @@ def test_process_is_found_although_its_run_was_recorded_as_stopped(store) -> Non
     record_process(store)
     record(store, "stopped")
 
+    runs = RecordedRuns(store, process_factory=ObservedProcess())
+
+    assert runs.running_services() == {"coding"}
     with pytest.raises(ApplicationError, match="PID 4242"):
-        RecordedRuns(store, process_factory=ObservedProcess()).require_gone()
+        runs.require_gone()
+    runs.stop("coding")
+    assert runs.running_services() == frozenset()
 
 
 def test_other_services_are_left_alone(store) -> None:

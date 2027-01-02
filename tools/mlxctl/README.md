@@ -440,11 +440,12 @@ mlxctl remove
 ```
 
 mlxctl deletes its state only when the process of every recorded Service Run is
-gone. It stops a process that outlived the Supervisor itself, if the process ID,
-start time, and owner all match the record. If a process does not stop, or
-mlxctl cannot tell whether it is still the service, removal stops, names the
-service and process ID, and keeps mlxctl's state. Check the process with
-`ps -p PID`, stop it if it is the service, and run `mlxctl remove` again.
+gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
+mlxctl stops it, provided that the process ID, start time, and owner all match
+the record. If it does not stop, or mlxctl cannot tell whether it is still the
+service, removal stops, names the service and process ID, and keeps mlxctl's
+state. Check the process with `ps -p PID`, stop it if it is the service, and run
+`mlxctl remove` again. Each run looks for these processes again.
 
 Removal ends with a `Kept` list when something stays. A client setting that no
 longer has the value mlxctl set is yours now, so mlxctl leaves it. The list

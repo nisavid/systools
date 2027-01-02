@@ -560,7 +560,15 @@ def removal_inventory(
     config_store: ConfigStore[MlxctlConfig],
     supply: ModelSupply,
     home: Path,
+    *,
+    surviving: Collection[str] = (),
 ) -> RemovalInventory:
+    """Find what removal has to stop, delete, or keep.
+
+    `surviving` names services whose process still runs, also where mlxd recorded
+    the run as stopped.
+    """
+
     config = (
         config_store.load().value
         if config_store.exists
@@ -572,13 +580,12 @@ def removal_inventory(
         for item in OperationalStateStore(paths.state_db).snapshots("service_run")
         if item.get("service")
     }
-    running = tuple(
-        sorted(
-            service
-            for service, state in run_states.items()
-            if state in {"starting", "ready", "unhealthy", "stopping"}
-        )
-    )
+    active = {
+        service
+        for service, state in run_states.items()
+        if state in {"starting", "ready", "unhealthy", "stopping"}
+    }
+    running = tuple(sorted(active.union(surviving)))
     owned = tuple(
         str(path)
         for path in (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)

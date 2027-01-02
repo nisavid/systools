@@ -64,6 +64,15 @@ class RecordedRuns:
         self._terminate_timeout = terminate_timeout
         self._kill_timeout = kill_timeout
 
+    def running_services(self) -> frozenset[str]:
+        """Name the services with a process that still runs, whatever their state."""
+
+        return frozenset(
+            run.service
+            for run in self._runs(None)
+            if run.service and self._observe(run)[0] is ProcessState.RUNNING
+        )
+
     def require_gone(self) -> None:
         """Fail unless every process that was ever recorded is gone."""
 
