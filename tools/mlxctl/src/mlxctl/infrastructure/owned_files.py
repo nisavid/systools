@@ -16,6 +16,7 @@ import shutil
 import stat
 import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -254,20 +255,40 @@ def _device(path: str | Path) -> int:
 
 
 def _mount_problem(path: Path) -> str | None:
-    """Say why a folder stays that is, or holds, a part of another volume."""
+    """Say why a folder stays that is, or holds, a part of another volume.
+
+    A bind mount of the same file system has the same device, so it is not found.
+    """
 
     device = _device(path.parent)
-    mount = path if _device(path) != device else None
-    for folder, folders, files in os.walk(path):
-        if mount is not None:
-            break
-        entries = (os.path.join(folder, name) for name in (*folders, *files))
-        mount = next((entry for entry in entries if _device(entry) != device), None)
-    if mount is None:
-        return None
+    if _device(path) != device:
+        return _on_another_volume(path)
+    pending = [str(path)]
+    while pending:
+        folder = pending.pop()
+        try:
+            for name in os.listdir(folder):
+                entry = os.path.join(folder, name)
+                with suppress(FileNotFoundError):  # it is gone, and the rest is not
+                    if _device(entry) != device:
+                        return _on_another_volume(entry)
+                    if stat.S_ISDIR(os.lstat(entry).st_mode):
+                        pending.append(entry)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return (
+                f"mlxctl cannot look into {folder} ({error.strerror}), so it cannot "
+                "tell what would be deleted. Make that folder accessible, for example "
+                "with `chmod u+rwx`, and run `mlxctl remove` again."
+            )
+    return None
+
+
+def _on_another_volume(path: str | Path) -> str:
     return (
-        f"{mount} is a mount point, and mlxctl does not delete what is on another "
-        "volume. Unmount it and run `mlxctl remove` again."
+        f"{path} is on another volume, and mlxctl does not delete what is there. "
+        "Unmount the volume and run `mlxctl remove` again."
     )
 
 
@@ -742,8 +763,9 @@ class OwnedFiles:
             f"Only this file says that {first}{more} is adopted. Without it, a later "
             "removal could delete an adopted folder. To let this file go, first move "
             "the adopted folders that you want to keep out of mlxctl's folders. Then "
-            "run `mlxctl model uninstall` or `mlxctl runtime remove` for what you "
-            "adopted, and `mlxctl remove` again, or delete the file yourself."
+            "run `mlxctl service remove` for each service that uses what you adopted, "
+            "`mlxctl model uninstall` or `mlxctl runtime remove` for what you adopted, "
+            "and `mlxctl remove` again. Or delete the file yourself."
         )
 
 

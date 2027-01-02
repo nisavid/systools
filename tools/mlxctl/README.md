@@ -451,16 +451,19 @@ its folders is under `Stays`, with the reason:
   the install was cut off at the very end, the folder already has its final name
   but no ownership marker yet. It stays, as does any other folder in `runtimes/`
   without a valid marker, because mlxctl cannot tell that it made it.
-- An installation that holds a mount point stays whole, so that mlxctl deletes
-  nothing on another volume. Unmount it and run `mlxctl remove` again.
+- If a separate volume is mounted in an installation, the installation stays whole.
+  Unmount the volume and run `mlxctl remove` again. mlxctl does not notice a bind
+  mount of a folder on the same file system, so unmount that before you remove
+  mlxctl. An installation with a folder that mlxctl cannot read stays whole too.
 - An archived configuration whose content does not match its name stays, as does a
   `gateway.token` whose mode is not `0600`.
 - If you adopted a model or runtime, `config.toml` stays, because only that file
   says that you adopted it. Without it, a later removal could delete an adopted
   folder as mlxctl's own. To let the file go, first move the adopted folders that
-  you want to keep out of mlxctl's folders. Then run `mlxctl model uninstall` or
-  `mlxctl runtime remove` for what you adopted, and `mlxctl remove` again, or
-  delete the file yourself.
+  you want to keep out of mlxctl's folders. Then run `mlxctl service remove` for
+  each service that uses what you adopted, `mlxctl model uninstall` or `mlxctl
+  runtime remove` for what you adopted, and `mlxctl remove` again. Or delete the
+  file yourself.
 - Before mlxctl deletes a file or a finished installation, it renames it to check
   it once more. An install that was cut off is not renamed. If removal is cut off
   at that moment, or cannot give a file its name back, a name such as

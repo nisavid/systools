@@ -91,8 +91,10 @@ What removal deletes in the folders:
 - A Runtime Installation is deleted whole if its ownership marker is valid. So is
   an unfinished one: a folder that the current user owns, not a link, directly in
   `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
-  Any other folder there stays. So does either kind if it is a mount point or holds
-  one.
+  Any other folder there stays. So does either kind if any part of it is on
+  another device than `runtimes/`, as a separate volume mounted there is, or cannot
+  be read. A bind mount of the same file system has the same device and is not
+  detected.
 - Just before it deletes a file or a finished installation, removal renames it to
   `.<name>.mlxctl-removing-<32 hexadecimal digits>` and checks that it is still the
   one that was checked. The configuration and its archive, database, token, and lock file must also

@@ -1121,8 +1121,9 @@ def test_any_adopted_folder_keeps_the_configuration(
     reason, shown = stays(files)[str(paths.config_dir)]
     assert shown == ("config.toml",)
     assert f"that {adopted} (and 1 more) is adopted" in reason
-    for command in ("mlxctl model uninstall", "mlxctl runtime remove"):
-        assert command in reason
+    commands = ("mlxctl service remove", "mlxctl model uninstall", "mlxctl remove")
+    assert sorted(map(reason.index, commands)) == [*map(reason.index, commands)]
+    assert "mlxctl runtime remove" in reason
     for other in others:
         remove(owned(other, adopted=[adopted]))
     assert sorted(adopted.rglob("*")) == before
@@ -1251,4 +1252,49 @@ def test_an_installation_with_a_mount_point_stays_whole(
     assert sorted(root.rglob("*")) == before
     reason, shown = stays(files)[str(paths.runtime_dir)]
     assert shown == (name,)
-    assert f"{mount} is a mount point" in reason
+    assert f"{mount} is on another volume" in reason
+
+
+@pytest.mark.parametrize("name", ["optiq-1", f".optiq-1.staging-{TOKEN}"])
+@pytest.mark.parametrize("mode", [0o400, 0])
+def test_an_installation_with_an_unreadable_folder_stays_whole(
+    paths: MlxctlPaths, name: str, mode: int
+) -> None:
+    fill(paths)
+    root = paths.runtime_dir / name
+    closed = root / "closed"
+    closed.mkdir()
+    (closed / "file").touch()
+    before = sorted(root.rglob("*"))
+    closed.chmod(mode)
+    try:
+        remove(files := owned(paths))
+        reason, shown = stays(files)[str(paths.runtime_dir)]
+    finally:
+        closed.chmod(0o700)
+
+    assert shown == (name,)
+    assert str(closed) in reason
+    assert sorted(root.rglob("*")) == before
+
+
+@pytest.mark.parametrize("name", ["optiq-1", f".optiq-1.staging-{TOKEN}"])
+@pytest.mark.parametrize("mounted", [False, True])
+def test_a_file_that_vanishes_during_the_mount_check_changes_nothing_else(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch, name: str, mounted: bool
+) -> None:
+    fill(paths)
+    root = paths.runtime_dir / name
+    (root / "a-file").touch()
+    (root / "z-volume").mkdir()
+    device = owned_files._device
+
+    def vanish(path: str | Path) -> int:
+        if Path(path).name == "a-file":
+            Path(path).unlink(missing_ok=True)
+        return device(path) + (mounted and Path(path).name == "z-volume")
+
+    monkeypatch.setattr(owned_files, "_device", vanish)
+
+    assert (name in names(owned(paths))) is not mounted
+    assert (str(paths.runtime_dir) in stays(owned(paths))) is mounted
