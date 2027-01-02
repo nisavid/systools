@@ -595,11 +595,12 @@ class RuntimeSupplyPort:
         return result
 
     def _existing_tested(self, bundle_id: str) -> RuntimeInstallation | None:
-        """Return the bundle's installation if a fresh one would be no better.
+        """Return the bundle's installation if its folder and packages check out.
 
-        A registered installation that fails is an error: services may use it. One
-        that mlxctl finished but never registered is left to the normal install,
-        which reports the folder that is in its way.
+        The folder is checked before anything in it runs. An installation that
+        mlxctl finished but never registered is registered now. One that fails is
+        an error if it is registered, because services may use it. Otherwise it is
+        left to the normal install, which reports the folder that is in its way.
         """
 
         runtimes = (
@@ -613,8 +614,10 @@ class RuntimeSupplyPort:
             else None
         )
         try:
+            self._validate_managed_installation(
+                bundle_id, self._installation_root / bundle_id
+            )
             verified = self._manager.verify_tested(bundle_id, self._installation_root)
-            self._validate_managed_installation(verified)
             if registered is not None and registered != replace(
                 verified, capabilities=registered.capabilities
             ):
@@ -750,7 +753,9 @@ class RuntimeSupplyPort:
             )
         _require_confirmed(parameters, "runtime removal")
         if installation.provenance != "adopted":
-            self._validate_managed_installation(installation)
+            self._validate_managed_installation(
+                installation.installation_id, installation.root
+            )
             self._filesystem.remove(installation.root)
         self._remove_runtime_record(resource)
         return {
@@ -782,7 +787,9 @@ class RuntimeSupplyPort:
             _require_confirmed(parameters, "runtime pruning")
         for installation in candidates:
             if installation.provenance != "adopted":
-                self._validate_managed_installation(installation)
+                self._validate_managed_installation(
+                    installation.installation_id, installation.root
+                )
         for installation in candidates:
             if installation.provenance != "adopted":
                 self._filesystem.remove(installation.root)
@@ -836,11 +843,11 @@ class RuntimeSupplyPort:
         else:
             os.close(descriptor)
 
-    def _validate_managed_installation(self, installation: RuntimeInstallation) -> None:
+    def _validate_managed_installation(self, installation_id: str, path: Path) -> None:
+        """Check the folder and its ownership marker without running anything."""
+
         root = _validate_runtime_directory(
-            installation.root,
-            self._installation_root,
-            installation.installation_id,
+            path, self._installation_root, installation_id
         )
         marker = root / ".mlxctl-runtime-owner.json"
         try:
@@ -865,7 +872,7 @@ class RuntimeSupplyPort:
         if len(raw) > 16 * 1024:
             raise SupplyPortError("runtime ownership marker exceeds the size limit")
         expected = {
-            "installation_id": installation.installation_id,
+            "installation_id": installation_id,
             "owner": "mlxctl",
             "root": str(root),
             "schema_version": 1,

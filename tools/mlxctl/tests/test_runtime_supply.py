@@ -386,7 +386,7 @@ def installed_optiq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return manager, installation
 
 
-def test_existing_tested_installation_passes_the_fresh_install_checks(
+def test_existing_installation_with_the_locked_packages_is_accepted(
     installed_optiq,
 ) -> None:
     manager, installation = installed_optiq

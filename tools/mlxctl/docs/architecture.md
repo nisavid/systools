@@ -162,12 +162,13 @@ likely, borderline, no-fit, or unknown and includes its assumptions. The setup
 plan blocks a known no-fit selection and makes uncertain evidence visible before
 confirmation.
 
-The setup plan also holds every desired-state setting and trust grant that setup
-writes, before and after. Setup runs its configuration steps through the same
-operations as the CLI, each confirmed with the fingerprint of the state under
-review. Before each step it compares desired state and trust grants with what
-the last step left, and it stops on any other change. It compares them once more
-before it reports that setup is complete.
+The setup plan also holds every desired-state setting and trust grant that its
+due steps write, before and after. It shows none for finished steps. Setup runs
+its configuration steps through the same operations as the CLI, each confirmed
+with the fingerprint of the state under review. Before each step it compares
+desired state and trust grants with what the last step left, and it stops on
+any other change. It compares them once more before it reports that setup is
+complete.
 
 A step counts as finished only if its latest run finished with the inputs in the
 plan. Each run marks its step as due before it changes anything, and product

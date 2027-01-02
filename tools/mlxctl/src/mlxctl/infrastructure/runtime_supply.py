@@ -383,10 +383,10 @@ class RuntimeManager:
     def verify_tested(
         self, bundle_id: str, installation_root: Path
     ) -> RuntimeInstallation:
-        """Hold an existing tested installation to what a fresh install proves.
+        """Probe an existing tested installation and compare it with its lock.
 
-        A fresh install contains exactly the locked packages because it was just
-        built from the lock. An existing one has to be compared with it.
+        This runs the installation's Python and launcher. It compares the names
+        and versions of the installed packages, not the contents of their files.
         """
 
         bundle = self._bundle(bundle_id)
