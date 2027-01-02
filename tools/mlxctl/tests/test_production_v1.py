@@ -765,6 +765,53 @@ class TestProductionComposition:
                 )
             assert owned.exists()
 
+    @pytest.mark.parametrize(
+        ("owned", "state"),
+        [
+            (("root", "root/state"), "root/state"),
+            (("root/state", "root"), "root/state"),
+            (("root", "root/deep/er/state"), "root/deep/er/state"),
+            (("root",), "root/../root/state"),
+            (("root",), "root/link"),
+        ],
+        ids=["outer first", "inner first", "deeper", "not normalized", "link"],
+    )
+    @pytest.mark.parametrize("relative", [False, True])
+    def test_state_removal_spares_client_records_under_any_owned_path(
+        self, tmp_path, monkeypatch, owned, state, relative
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        base = Path() if relative else tmp_path
+        for name in ("root", "elsewhere"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "root/link").symlink_to(tmp_path / "elsewhere")
+        records = base / state / "clients"
+        records.mkdir(parents=True)
+        record = records / "codex.ownership.json"
+        backup = records / "codex.config.backup"
+        for path in (record, backup, records.parent / "state.sqlite3"):
+            path.write_text("x")
+        (tmp_path / "root/config.toml").write_text("x")
+        remover = OwnedStateRemover(
+            [base / path for path in owned],
+            client_records=records,
+            confirm_stopped=lambda: None,
+        )
+        parameters = {"paths": [str(base / path) for path in owned], "confirmed": True}
+
+        remover.execute("state.remove", parameters)
+
+        assert record.exists()
+        assert backup.exists()
+        if state != "root/link":
+            assert not (records.parent / "state.sqlite3").exists()
+        assert not (tmp_path / "root/config.toml").exists()
+
+        record.unlink()
+        remover.execute("state.remove", parameters)
+
+        assert not any((tmp_path / path).exists() for path in owned)
+
     def test_recommended_setup_blocks_undersized_mac(self) -> None:
         with pytest.raises(ValueError, match="no recommended setup profile fits"):
             _setup_planner().plan(

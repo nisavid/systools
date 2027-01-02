@@ -194,12 +194,21 @@ class OwnedStateRemover:
     def _without_client_records(self, path: Path) -> tuple[Path, ...]:
         """Spare the records of client settings that are still in place."""
 
-        if path != self._client_records.parent or not has_client_records(
-            self._client_records
+        # Any owned path can hold the records, a path can be relative, and a link
+        # can lead to them. Such a link stays, so that their path still works.
+        records = self._client_records
+        written = Path(os.path.abspath(path)), Path(os.path.abspath(records))
+        actual = path.resolve(), records.resolve()
+        if not has_client_records(records) or not any(
+            target.is_relative_to(holder) for holder, target in (written, actual)
         ):
             return (path,)
+        if path.is_symlink() or actual[0] == actual[1]:
+            return ()
         return tuple(
-            child for child in sorted(path.iterdir()) if child != self._client_records
+            target
+            for child in sorted(path.iterdir())
+            for target in self._without_client_records(child)
         )
 
 
