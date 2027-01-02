@@ -1806,6 +1806,12 @@ def test_removal_refuses_a_configuration_of_another_program(mac: Mac) -> None:
     assert mac.registered
     assert (mac.home / ".codex/config.toml").exists()
     assert mac.paths.runtime_dir.exists()
+    copies = [
+        path
+        for path in mac.paths.config_dir.rglob("*")
+        if path.is_file() and "theme" in path.read_text()
+    ]
+    assert copies == [mac.paths.config_file]
     mac.paths.config_file.write_text(own)
 
 

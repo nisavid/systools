@@ -526,7 +526,8 @@ existed before. A shared log folder is a poor idea: mlxctl writes to
 `coding.log`, and `mlxctl remove` deletes the files with those names, whoever made
 them.
 
-Runtime and model content, state, logs, and client ownership evidence do not belong in Git.
+Runtime and model content, state, logs, and client ownership evidence do not
+belong in Git.
 
 For launchd and deployment-tool integration, see
 [`docs/deployment-contract.md`](docs/deployment-contract.md). For the resource

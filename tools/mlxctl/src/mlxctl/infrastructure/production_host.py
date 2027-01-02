@@ -621,8 +621,9 @@ def removable_config(
             f"{paths.config_file} is not a valid mlxctl configuration, so mlxctl "
             f"deleted nothing. {setting} sets the folder that it is in. If the file "
             f"belongs to another program, set {setting} to the folder that mlxctl "
-            "used before. If it is mlxctl's, correct it.",
-            next_actions=("mlxctl config validate", "mlxctl remove"),
+            "used before. If it is mlxctl's, correct it: `mlxctl config validate` "
+            "says what is wrong.",
+            next_actions=("mlxctl remove",),
         )
     return config_store.load().value
 

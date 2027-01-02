@@ -95,7 +95,7 @@ What removal deletes in the folders:
 - The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
   and everything in the `kept` list stay, even inside one of the folders.
 - If `config.toml` is not a valid mlxctl configuration, removal fails with
-  `invalid_config` and changes nothing. The message names the file and the
+  `invalid_config` and deletes nothing. The message names the file and the
   environment variable that sets its folder.
 
 The plan's `removes` list has an entry for each folder, with the path and size of
