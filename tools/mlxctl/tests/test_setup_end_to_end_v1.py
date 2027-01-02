@@ -1259,13 +1259,16 @@ def test_setup_restores_what_a_partial_deletion_removed(
     removal = mac.preview("remove")
     unlink = os.unlink
 
-    def fail_halfway(name: str, *, dir_fd: int) -> None:
-        unlink(f"{name}/.mlxctl-runtime-owner.json", dir_fd=dir_fd)
+    failures = [OSError("the folder is in use")]
+
+    def fail_halfway(_name: str, *, dir_fd: int) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            unlink(".mlxctl-runtime-owner.json", dir_fd=dir_fd)
         raise OSError("the folder is in use")
 
     def fail_at_database(path: str, **options: Any) -> None:
-        if path == mac.paths.state_db.name:
-            raise OSError("the folder is in use")
+        if str(path).startswith(f".{mac.paths.state_db.name}.") and failures:
+            raise failures.pop()
         unlink(path, **options)
 
     with monkeypatch.context() as patch:

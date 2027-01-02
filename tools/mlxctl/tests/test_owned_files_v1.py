@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import tempfile
@@ -615,23 +616,30 @@ def test_nothing_that_stays_is_deleted_in_any_layout(
     )
 
 
+@pytest.mark.parametrize("name", ["optiq-1", f".optiq-1.staging-{TOKEN}"])
 def test_an_interrupted_deletion_can_be_finished(
-    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     fill(paths)
-    (paths.runtime_dir / f".optiq-1.staging-{TOKEN}/bin").rmdir()
-    (paths.runtime_dir / f".optiq-1.staging-{TOKEN}").rmdir()
+    for folder in paths.runtime_dir.iterdir():
+        if folder.name != name:
+            shutil.rmtree(folder)
+    (paths.runtime_dir / name / "marker").touch()
 
-    def fail(name: str, *, dir_fd: int) -> None:
-        os.unlink(f"{name}/.mlxctl-runtime-owner.json", dir_fd=dir_fd)
-        raise OSError("interrupted")
+    def fail(_name: str, *, dir_fd: int) -> None:
+        os.unlink("marker", dir_fd=dir_fd)
+        raise OSError(16, "Resource busy")
 
     with monkeypatch.context() as patch:
         patch.setattr(owned_files.shutil, "rmtree", fail)
-        with pytest.raises(OSError, match="interrupted"):
+        with pytest.raises(ApplicationError, match="Resource busy") as raised:
             remove(owned(paths))
     (left,) = paths.runtime_dir.iterdir()
     assert left.name != "optiq-1"  # so setup can install it again
+    assert str(left) in str(raised.value)
+    assert str(paths.runtime_dir / name) in str(raised.value)
+    if name.startswith("."):
+        assert left.name == name
 
     remove(owned(paths))
 
@@ -753,6 +761,161 @@ def test_an_entry_swapped_after_judging_stays(
     assert files.delete(item) is False
     assert target.exists()
     assert not target.is_dir() or (target / "mine.txt").exists()
+
+
+def swap_before_renaming(
+    monkeypatch: pytest.MonkeyPatch, target: Path, swap: Callable[[], None]
+) -> None:
+    """Change an entry after its last check under its own name."""
+
+    rename = os.rename
+    swapped = False
+
+    def swap_then_rename(source: Any, goal: Any, **options: Any) -> None:
+        nonlocal swapped
+        if source == target.name and not swapped:
+            swapped = True
+            swap()
+        rename(source, goal, **options)
+
+    monkeypatch.setattr(os, "rename", swap_then_rename)
+
+
+SWAPPED = [
+    "config/config.toml",
+    "state/state.sqlite3",
+    "state/gateway.token",
+    "data/runtimes/optiq-1",
+]
+
+
+def prepare_swap(home: Path, target: Path) -> Callable[[], None]:
+    mine = home / "mine"
+    if target.is_dir():
+        mine.mkdir()
+        (mine / "mine.txt").write_text("mine")
+    else:
+        mine.write_text("mine")
+
+    def swap() -> None:
+        target.rename(home / "moved")
+        mine.rename(target)
+
+    return swap
+
+
+@pytest.mark.parametrize("name", SWAPPED)
+def test_an_entry_swapped_after_the_last_check_is_put_back(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    before = set(os.listdir(target.parent))
+    swap_before_renaming(monkeypatch, target, prepare_swap(home, target))
+
+    assert files.delete(item) is False
+
+    mine = target / "mine.txt" if target.is_dir() else target
+    assert mine.read_text() == "mine"
+    assert set(os.listdir(target.parent)) == before
+
+
+@pytest.mark.parametrize("name", SWAPPED)
+def test_an_entry_that_cannot_be_put_back_is_named_and_stays(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    before = set(os.listdir(target.parent))
+    swap = prepare_swap(home, target)
+    entry = owned_files._entry
+
+    def occupy(folder: int, entry_name: str) -> tuple[int, int] | None:
+        if entry_name.endswith(target.name) or not entry_name.startswith("."):
+            return entry(folder, entry_name)
+        # A third program takes the name while mlxctl checks what it moved.
+        if target.suffix:
+            target.write_text("third")
+        else:
+            target.mkdir()
+        return entry(folder, entry_name)
+
+    with monkeypatch.context() as patch:
+        swap_before_renaming(patch, target, swap)
+        patch.setattr(owned_files, "_entry", occupy)
+        with pytest.raises(ApplicationError) as raised:
+            files.delete(item)
+
+    (left,) = set(os.listdir(target.parent)) - before
+    held = target.parent / left
+    assert raised.value.code == "unsafe_path"
+    assert str(held) in str(raised.value)
+    assert str(target) in str(raised.value)
+    assert target.is_dir() or target.read_text() == "third"
+
+    remove(owned(paths))
+
+    mine = held / "mine.txt" if held.is_dir() else held
+    assert mine.read_text() == "mine"
+    rows = [row for row in owned(paths).listing().stays if left in row.names]
+    assert [target.name in row.reason for row in rows] == [True]
+
+
+@pytest.mark.parametrize("name", [*SWAPPED, "logs/supervisor.log"])
+def test_what_a_crash_left_under_a_temporary_name_stays_and_is_explained(
+    paths: MlxctlPaths, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    fill(paths)
+    target = home / name
+    files = owned(paths)
+    (item,) = [item for item in files.listing().items if item.path == target]
+    before = set(os.listdir(target.parent))
+    rename = os.rename
+
+    def crash(*arguments: Any, **options: Any) -> None:
+        rename(*arguments, **options)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", crash)
+        with pytest.raises(KeyboardInterrupt):
+            files.delete(item)
+    (left,) = set(os.listdir(target.parent)) - before
+
+    remove(files := owned(paths))
+
+    assert (target.parent / left).exists()
+    reason, shown = stays(files)[str(target.parent)]
+    assert shown == (left,)
+    assert f"named {target.name} before" in reason
+
+
+def test_a_file_that_cannot_be_deleted_keeps_its_name(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill(paths)
+    files = owned(paths)
+    (item,) = [i for i in files.listing().items if i.path == paths.state_db]
+    unlink = os.unlink
+    failures = [OSError(16, "Resource busy")]
+
+    def fail_once(name: Any, **options: Any) -> None:
+        if failures:
+            raise failures.pop()
+        unlink(name, **options)
+
+    before = set(os.listdir(paths.state_dir))
+    monkeypatch.setattr(os, "unlink", fail_once)
+
+    with pytest.raises(ApplicationError, match="Resource busy") as raised:
+        files.delete(item)
+
+    assert str(paths.state_db) in str(raised.value)
+    assert set(os.listdir(paths.state_dir)) == before
 
 
 def ignore_case(monkeypatch: pytest.MonkeyPatch) -> None:
