@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -34,7 +35,12 @@ from typer.testing import CliRunner
 from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.setup import SetupPreflight
-from mlxctl.infrastructure import client_integrations, production, production_host
+from mlxctl.infrastructure import (
+    client_integrations,
+    owned_files,
+    production,
+    production_host,
+)
 from mlxctl.infrastructure.launchd import CommandResult
 from mlxctl.infrastructure.local_backend import LocalOperationBackend
 from mlxctl.infrastructure.model_intelligence import EvidenceState, TrustSignal
@@ -44,6 +50,7 @@ from mlxctl.infrastructure.model_supply import (
     VerificationResult,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort
+from mlxctl.infrastructure.owned_files import Area, OwnedFiles
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeProbeResult,
@@ -72,6 +79,35 @@ STEPS = [
 ]
 
 
+class WrittenPaths:
+    """Record the paths that Python code creates, also those that exist only briefly.
+
+    Python reports a file opened relative to a folder by its name alone. It does not
+    report the side files that SQLite creates.
+    """
+
+    def __init__(self) -> None:
+        self.active: set[str] | None = None
+        sys.addaudithook(self._record)  # for good: Python has no way to remove it
+
+    def _record(self, event: str, arguments: tuple) -> None:
+        if self.active is None:
+            return
+        created: object = None
+        if event == "open":
+            path, _mode, flags = arguments
+            created = path if flags & os.O_CREAT else None
+        elif event in {"os.mkdir", "tempfile.mkstemp", "sqlite3.connect"}:
+            created = arguments[0]
+        elif event in {"os.rename", "os.link", "socket.bind"}:
+            created = arguments[1]
+        if isinstance(created, str | bytes | os.PathLike):
+            self.active.add(os.fsdecode(created))
+
+
+written = WrittenPaths()
+
+
 def free_port() -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -83,6 +119,7 @@ class Mac:
 
     def __init__(self, root: Path) -> None:
         self.home = root
+        self.users: set[Path] = set()  # files that a test puts in mlxctl's folders
         self.paths = MlxctlPaths(
             root / "config", root / "state", root / "data", root / "logs"
         )
@@ -197,6 +234,35 @@ class Mac:
     @property
     def trust(self) -> tuple[dict, ...]:
         return OperationalStateStore(self.paths.state_db).snapshots("trust")
+
+    def check_written(self, created: set[str]) -> None:
+        """Check that removal knows every name that mlxctl wrote in its folders."""
+
+        files = OwnedFiles(
+            self.paths, services=[SERVICE], removing=["codex", "hindsight"]
+        )
+        left = {
+            Path(row.folder, name)
+            for row in files.listing().stays
+            for name in row.names
+        }
+        assert left - self.users == set()
+
+        areas = {
+            self.paths.config_dir: Area.CONFIG,
+            self.paths.config_dir / ".config.toml.history": Area.HISTORY,
+            self.paths.state_dir: Area.STATE,
+            self.paths.state_dir / "clients": Area.CLIENTS,
+            self.paths.data_dir: Area.DATA,
+            self.paths.runtime_dir: Area.RUNTIMES,
+            self.paths.log_dir: Area.LOG,
+        }
+        for text in created:
+            path = Path(text)
+            if text and "/" not in text:  # relative to a folder that is open
+                assert files.writes(Area.STATE, text), text
+            elif path.parent in areas and path not in areas and path not in self.users:
+                assert files.writes(areas[path.parent], path.name), path
 
     # What the tests replace
 
@@ -469,9 +535,14 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
             return remove_state(remover, operation, parameters)
 
         monkeypatch.setattr(production_host.OwnedStateRemover, "execute", state_execute)
-        yield mac
-        mac.fail = None
-        mac.stop_daemon()
+        written.active = set()
+        try:
+            yield mac
+            mac.fail = None
+            mac.stop_daemon()
+        finally:
+            created, written.active = written.active, None
+        mac.check_written(created)
 
 
 def states(preview: Mapping[str, object]) -> dict[str, str]:
@@ -1173,35 +1244,42 @@ def test_setup_restores_what_an_interrupted_removal_undid(
     assert codex.read_text() == configured
 
 
-@pytest.mark.parametrize("folder", ["state_dir", "data_dir"])
+@pytest.mark.parametrize("stop", ["installation", "database"])
 def test_setup_restores_what_a_partial_deletion_removed(
-    mac: Mac, monkeypatch: pytest.MonkeyPatch, folder: str
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
     mac.setup()
     configured = mac.config
     removal = mac.preview("remove")
-    kept = getattr(mac.paths, folder)
-    rmtree = shutil.rmtree
+    unlink = Path.unlink
 
-    def fail_at_folder(path, *arguments, **options):
-        if Path(path) == kept:
+    def fail_halfway(path: Path) -> None:
+        unlink(path / ".mlxctl-runtime-owner.json")
+        raise OSError("the folder is in use")
+
+    def fail_at_database(path: Path, missing_ok: bool = False) -> None:
+        if path == mac.paths.state_db:
             raise OSError("the folder is in use")
-        rmtree(path, *arguments, **options)
+        unlink(path, missing_ok)
 
     with monkeypatch.context() as patch:
-        patch.setattr(production_host.shutil, "rmtree", fail_at_folder)
+        if stop == "installation":
+            patch.setattr(owned_files.shutil, "rmtree", fail_halfway)
+        else:
+            patch.setattr(Path, "unlink", fail_at_database)
         with pytest.raises(ApplicationError, match="the folder is in use"):
             mac.confirm(removal)
     assert not mac.paths.config_file.exists()
-    assert kept.exists()
+    assert mac.paths.state_db.exists()
 
     preview = mac.preview()
-    due = STEPS if folder == "data_dir" else STEPS[1:]  # all evidence is gone
-    assert ready(preview) == due
+    assert ready(preview) == STEPS[1:]
     assert mac.confirm(preview)["state"] == "complete"
 
     assert mac.config == configured
-    assert (mac.runtime_downloads, mac.model_downloads, mac.requests) == (1, 1, 2)
+    assert (mac.runtime_downloads, mac.model_downloads, mac.requests) == (2, 1, 2)
+    assert mac.confirm(mac.preview("remove"))["stays"] == []
+    assert not mac.paths.data_dir.exists()
 
 
 @pytest.fixture
@@ -1452,6 +1530,7 @@ def test_removal_names_a_model_catalog_it_cannot_read(
     target = catalog.with_suffix(".target")
     catalog.rename(target)
     catalog.symlink_to(target)
+    mac.users = {target, catalog, target.parent}
     config = tomlkit.parse(mac.paths.config_file.read_text())
     cast(dict, config["clients"]).pop("codex")
     mac.paths.config_file.write_text(tomlkit.dumps(config))
@@ -1620,6 +1699,8 @@ def test_removal_through_the_application_refuses_a_relative_folder(
     assert (mac.home / ".codex/config.toml").read_text() == codex
     assert installed.config_file.exists()
     assert installed.runtime_dir.exists()
+    mac.paths = installed
+    written.active = set()  # also has the relative folders
 
 
 def test_removal_deletes_folders_set_to_absolute_paths(mac: Mac) -> None:
@@ -1637,3 +1718,92 @@ def test_removal_deletes_folders_set_to_absolute_paths(mac: Mac) -> None:
     assert mac.confirm(mac.preview("remove"))["state"] == "complete"
 
     assert not any((mac.home / name).exists() for name in ("c", "s/mlxctl", "d", "l"))
+
+
+def test_removal_leaves_what_others_keep_in_the_same_folders(mac: Mac) -> None:
+    """Every folder is the home folder, or a folder that macOS programs share."""
+
+    mac.paths = resolve_paths(
+        home=mac.home,
+        environment={
+            "MLXCTL_CONFIG_DIR": str(mac.home / ".config"),
+            "MLXCTL_STATE_DIR": str(mac.home),
+            "MLXCTL_DATA_DIR": str(mac.home),
+            "MLXCTL_LOG_DIR": str(mac.home / "Library/Logs"),
+        },
+    )
+    mine = {
+        mac.home / name: f"content of {name}"
+        for name in (
+            "notes.txt",
+            ".config/git/config",
+            "Library/Logs/other.log",
+            "runtimes/python/bin/python",
+            "runtimes/.DS_Store",
+        )
+    }
+    for path, content in mine.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    mac.setup()
+    mac.users = {*mac.home.iterdir(), *mine, mac.home / "runtimes/python"}
+    mac.users |= {path for path in (mac.home / ".config").iterdir()}
+    outside = (mac.home / "hub", mac.home / "Library/LaunchAgents")
+    removal = mac.preview("remove")
+
+    # A new file of someone else does not change what was confirmed.
+    late = mac.home / "Library/Logs/late.log"
+    late.write_text("x")
+    mac.users.add(late)
+    result = mac.confirm(removal)
+
+    assert result["state"] == "complete"
+    assert {path: path.read_text() for path in mine} == mine
+    assert late.exists()
+    assert all(path.is_dir() for path in outside)
+    assert sorted(path.name for path in mac.home.iterdir()) == sorted(
+        [".codex", ".config", ".hindsight", "Library", "hub", "notes.txt", "runtimes"]
+    )
+    assert sorted(path.name for path in (mac.home / "runtimes").iterdir()) == [
+        ".DS_Store",
+        "python",
+    ]
+    assert [path.name for path in (mac.home / ".config").iterdir()] == ["git"]
+    rows = {(row["folder"], tuple(row["names"])) for row in result["stays"]}
+    assert (str(mac.home / "Library/Logs"), ("late.log", "other.log")) in rows
+    assert str(mac.home / "runtimes" / BUNDLE) not in json.dumps(result["stays"])
+
+
+def test_removal_refuses_a_new_installation_after_the_preview(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    stage = mac.paths.runtime_dir / f".{BUNDLE}.staging-{'0' * 32}"
+    stage.mkdir()
+
+    with pytest.raises(ApplicationError) as raised:
+        mac.confirm(removal)
+    assert raised.value.code == "stale_plan"
+
+    removal = mac.preview("remove")
+    assert str(stage) in json.dumps(removal["removes"])
+    assert mac.confirm(removal)["state"] == "complete"
+    assert not mac.paths.data_dir.exists()
+
+
+def test_removal_refuses_a_configuration_of_another_program(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    own = mac.paths.config_file.read_text()
+    mac.paths.config_file.write_text('theme = "dark"\n')
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(removal)):
+        with pytest.raises(ApplicationError) as raised:
+            remove()
+        assert raised.value.code == "invalid_config"
+        assert str(mac.paths.config_file) in raised.value.message
+        assert "MLXCTL_CONFIG_DIR" in raised.value.message
+
+    assert mac.registered
+    assert (mac.home / ".codex/config.toml").exists()
+    assert mac.paths.runtime_dir.exists()
+    mac.paths.config_file.write_text(own)

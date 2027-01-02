@@ -11,10 +11,13 @@ from mlxctl.application.setup import (
     CapacityProfile,
     ExactSetupSelection,
     InstalledArtifacts,
+    OwnedPath,
     RecommendedProfile,
     RemovalInventory,
+    RemovedFolder,
     SetupPlanner,
     SetupPreflight,
+    StayingItems,
 )
 from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
@@ -23,6 +26,11 @@ from mlxctl.infrastructure.setup_port import (
 from mlxctl.infrastructure.state_store import OperationalStateStore
 
 GIB = 1024**3
+
+
+STAYS = StayingItems(
+    "~/Library/Logs", 1, (".DS_Store",), "mlxctl does not recognize it."
+)
 
 
 class FakeOwner:
@@ -196,6 +204,12 @@ class TestSetupOperationPort:
             shared_cache_paths=("~/.cache/huggingface/hub/models--qwen",),
             shared_cache_bytes=40 * GIB,
             unrelated_settings=("Codex theme", "Hindsight bank ID"),
+            removes=(
+                RemovedFolder(
+                    "~/.config/mlxctl", (OwnedPath("~/.config/mlxctl/config.toml", 9),)
+                ),
+            ),
+            stays=(STAYS,),
         )
 
     def port(self, *, model=None, facts=None, evidence=None):
@@ -760,6 +774,21 @@ class TestSetupOperationPort:
         assert preview["state"] == "review_required"
         assert preview["retained_paths"] == list(self.inventory.shared_cache_paths)
         assert preview["retained_settings"] == list(self.inventory.unrelated_settings)
+        assert preview["removes"] == [
+            {
+                "folder": "~/.config/mlxctl",
+                "items": [{"path": "~/.config/mlxctl/config.toml", "bytes": 9}],
+                "folder_deleted": "only if empty",
+            }
+        ]
+        assert preview["stays"] == [
+            {
+                "folder": "~/Library/Logs",
+                "count": 1,
+                "names": (".DS_Store",),
+                "reason": "mlxctl does not recognize it.",
+            }
+        ]
         assert self.supervisor.calls + self.clients.calls + self.config.calls == []
 
         result = port.remove(
@@ -783,9 +812,23 @@ class TestSetupOperationPort:
             call for call in self.config.calls if call[0] == "state.remove"
         )
         assert state_remove[1]["paths"] == self.inventory.product_owned_paths
+        assert result["stays"] == []  # the step says what is left by then
         assert self.inventory.shared_cache_paths[0] not in state_remove[1]["paths"]
 
-    def test_removal_goes_ahead_when_only_the_size_estimates_changed(self):
+    def test_removal_result_repeats_what_is_left(self):
+        left = {"folder": "/logs", "count": 1, "names": ["mine"], "reason": "why"}
+        self.config = FakeOwner({"state.remove": {"ok": True, "stays": [left]}})
+        port = self.port()
+        preview = port.preview_removal()
+
+        result = port.remove(
+            {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}
+        )
+
+        assert result["stays"] == [left]
+        assert "stays" not in cast(dict, result["results"])["state.remove"]
+
+    def test_removal_goes_ahead_when_only_what_is_not_confirmed_changed(self):
         port = self.port()
         preview = port.preview_removal()
         assert preview["freed_bytes_estimate"] == 2 * GIB
@@ -795,6 +838,8 @@ class TestSetupOperationPort:
             self.inventory,
             product_owned_bytes=2 * GIB + 1,
             shared_cache_bytes=41 * GIB,
+            removes=(),
+            stays=(STAYS, replace(STAYS, folder="~/.config/mlxctl")),
         )
         result = port.remove(
             {"confirmed": True, "plan_fingerprint": preview["plan_fingerprint"]}

@@ -36,6 +36,7 @@ from mlxctl.infrastructure.model_supply import (
     CacheInventory,
     ModelSupply,
 )
+from mlxctl.infrastructure.owned_files import MODE_NOTE, OwnedFiles
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production import (
     _ActivatingOperationOwner,
@@ -57,6 +58,7 @@ from mlxctl.infrastructure.production_host import (
     coherent_client_context,
     configured_model_installations,
     default_sampling,
+    files_to_remove,
     removal_inventory,
     resolve_uv,
     tree_size,
@@ -746,94 +748,68 @@ class TestProductionComposition:
             assert stopping.result()["state"] == "stopped"
             assert supervisor.calls == [("supervisor.stop", {})]
 
-    def test_state_removal_rejects_symlink_even_when_it_resolves_to_owned_path(
-        self,
+    def test_state_removal_deletes_only_what_was_reviewed(self, tmp_path) -> None:
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths, services=["coding"])
+        paths.config_file.write_text("schema_version = 1\n")
+        reviewed = files().listing().lasting()
+        late = paths.log_dir / "coding.log"
+        late.write_text("x")
+        lock = paths.config_dir / "config.toml.lock"  # comes and goes
+        lock.write_text("")
+        remover = OwnedStateRemover(files, confirm_stopped=lambda: None)
+
+        result = remover.execute("state.remove", {"paths": reviewed, "confirmed": True})
+
+        assert late.exists()
+        assert not paths.config_dir.exists()
+        assert not paths.data_dir.exists()
+        assert str(lock) in cast(list, result["removed_paths"])
+        assert str(paths.config_dir) in cast(list, result["removed_paths"])
+        assert result["stays"] == [
+            {
+                "folder": str(paths.log_dir),
+                "count": 1,
+                "names": ("coding.log",),
+                "reason": "It was not in the plan that you confirmed.",
+                "note": MODE_NOTE,
+            }
+        ]
+
+    def test_state_removal_reports_an_empty_folder_it_cannot_delete(
+        self, tmp_path, monkeypatch
     ) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            owned = root / "owned"
-            owned.mkdir()
-            link = root / "link"
-            link.symlink_to(owned, target_is_directory=True)
-            remover = OwnedStateRemover(
-                (owned,), client_records=root / "clients", confirm_stopped=lambda: None
-            )
+        paths = resolve_paths(home=tmp_path, environment={})
+        paths.prepare()
+        files = partial(OwnedFiles, paths)
+        rmdir = Path.rmdir
 
-            with pytest.raises(ApplicationError, match="outside mlxctl ownership"):
-                remover.execute(
-                    "state.remove", {"paths": [str(link)], "confirmed": True}
-                )
-            assert owned.exists()
+        def fail_for_logs(path: Path) -> None:
+            if path == paths.log_dir:
+                raise OSError(16, "Resource busy")
+            rmdir(path)
 
-    @pytest.mark.parametrize(
-        ("owned", "state"),
-        [
-            (("root", "root/state"), "root/state"),
-            (("root/state", "root"), "root/state"),
-            (("root", "root/deep/er/state"), "root/deep/er/state"),
-            (("root",), "root/../root/state"),
-            (("root",), "root/link"),
-        ],
-        ids=["outer first", "inner first", "deeper", "not normalized", "link"],
-    )
-    def test_state_removal_spares_client_records_under_any_owned_path(
-        self, tmp_path, owned, state
-    ) -> None:
-        base = tmp_path
-        for name in ("root", "elsewhere"):
-            (tmp_path / name).mkdir()
-        (tmp_path / "root/link").symlink_to(tmp_path / "elsewhere")
-        records = base / state / "clients"
-        records.mkdir(parents=True)
-        record = records / "codex.ownership.json"
-        backup = records / "codex.config.backup"
-        for path in (record, backup, records.parent / "state.sqlite3"):
-            path.write_text("x")
-        (tmp_path / "root/config.toml").write_text("x")
-        remover = OwnedStateRemover(
-            [base / path for path in owned],
-            client_records=records,
-            confirm_stopped=lambda: None,
-        )
-        parameters = {"paths": [str(base / path) for path in owned], "confirmed": True}
+        monkeypatch.setattr(Path, "rmdir", fail_for_logs)
 
-        remover.execute("state.remove", parameters)
-
-        assert record.exists()
-        assert backup.exists()
-        if state != "root/link":
-            assert not (records.parent / "state.sqlite3").exists()
-        assert not (tmp_path / "root/config.toml").exists()
-
-        record.unlink()
-        remover.execute("state.remove", parameters)
-
-        assert not any((tmp_path / path).exists() for path in owned)
-
-    @pytest.mark.parametrize("value", ["~/foo", "data", ""])
-    def test_state_removal_refuses_a_path_that_is_not_absolute(
-        self, tmp_path, monkeypatch, value
-    ) -> None:
-        monkeypatch.setenv("HOME", str(tmp_path / "home"))
-        kept = [tmp_path / name for name in ("home/foo", "work/data", "work/~/foo")]
-        for folder in kept:
-            folder.mkdir(parents=True)
-        monkeypatch.chdir(tmp_path / "work")
-        full = tmp_path / "full"
-        full.mkdir()
-        remover = OwnedStateRemover(
-            (full, Path(value)),
-            client_records=full / "clients",
-            confirm_stopped=lambda: pytest.fail("the path was not refused first"),
+        result = OwnedStateRemover(files, confirm_stopped=lambda: None).execute(
+            "state.remove", {"paths": files().listing().lasting(), "confirmed": True}
         )
 
-        with pytest.raises(ApplicationError, match="not full") as raised:
-            remover.execute(
-                "state.remove", {"paths": [str(full), value], "confirmed": True}
-            )
+        (row,) = cast(list, result["stays"])
+        assert (row["folder"], row["count"]) == (str(paths.log_dir), 0)
+        assert "Resource busy" in row["reason"]
 
-        assert raised.value.code == "unsafe_path"
-        assert all(folder.is_dir() for folder in (full, *kept))
+    def test_state_removal_looks_for_files_only_once_mlxd_is_gone(self) -> None:
+        def running() -> None:
+            raise ApplicationError("supervisor_running", "mlxd still answers")
+
+        remover = OwnedStateRemover(
+            lambda: pytest.fail("mlxd can still write files"), confirm_stopped=running
+        )
+
+        with pytest.raises(ApplicationError, match="still answers"):
+            remover.execute("state.remove", {"paths": ["/x"], "confirmed": True})
 
     def test_recommended_setup_blocks_undersized_mac(self) -> None:
         with pytest.raises(ValueError, match="no recommended setup profile fits"):
@@ -1295,3 +1271,68 @@ def test_removal_lists_only_services_whose_latest_run_is_active(tmp_path) -> Non
     )
 
     assert inventory.running_services == ("half-stopped", "restarted")
+    assert inventory.stays == ()
+    assert str(paths.state_db) in inventory.product_owned_paths
+    assert inventory.product_owned_bytes > 0
+
+
+@pytest.mark.parametrize("variable", ["MLXCTL_CONFIG_DIR", "XDG_CONFIG_HOME"])
+def test_removal_refuses_a_configuration_of_another_program(
+    tmp_path, variable: str
+) -> None:
+    paths = resolve_paths(home=tmp_path, environment={variable: str(tmp_path / "x")})
+    paths.prepare()
+    OperationalStateStore(paths.state_db)
+    content = 'theme = "dark"\napi_key = "private"\n'
+    paths.config_file.write_text(content)
+    config = ConfigStore(paths.config_file, validate_config)
+    supply = cast(
+        ModelSupply, SimpleNamespace(inventory=lambda: CacheInventory((), "", ()))
+    )
+    launchd = cast(LaunchdAdapter, _Launchd(running=True))
+    before = sorted(tmp_path.rglob("*"))
+
+    for look in (removal_inventory, files_to_remove):
+        with pytest.raises(ApplicationError) as raised:
+            look(paths, launchd, config, supply, tmp_path)
+        assert raised.value.code == "invalid_config"
+        assert str(paths.config_file) in raised.value.message
+        assert f"{variable} sets the folder" in raised.value.message
+        assert "private" not in raised.value.message
+
+    assert sorted(tmp_path.rglob("*")) == before
+    assert paths.config_file.read_text() == content
+
+
+def test_removal_protects_models_and_client_files(tmp_path) -> None:
+    hub = tmp_path / "hub"
+    snapshot = hub / "models--a--b/snapshots" / ("1" * 40)
+    snapshot.mkdir(parents=True)
+    paths = resolve_paths(
+        home=tmp_path,
+        environment={
+            "MLXCTL_STATE_DIR": str(tmp_path / ".codex"),
+            "MLXCTL_LOG_DIR": str(hub / "models--a--b"),
+        },
+    )
+    paths.prepare()
+    OperationalStateStore(paths.state_db)
+    (paths.log_dir / "supervisor.log").write_text("x")
+    cached = CachedRevision("a/b", "a/b", "1" * 40, snapshot, 1, "", None)
+
+    inventory = removal_inventory(
+        paths,
+        cast(LaunchdAdapter, _Launchd(running=True)),
+        ConfigStore(paths.config_file, validate_config),
+        cast(
+            ModelSupply,
+            SimpleNamespace(inventory=lambda: CacheInventory((cached,), "", ())),
+        ),
+        tmp_path,
+    )
+
+    assert str(paths.state_db) not in inventory.product_owned_paths
+    assert str(paths.log_dir / "supervisor.log") not in inventory.product_owned_paths
+    reasons = {row.folder: row.reason for row in inventory.stays}
+    assert ".codex" in reasons[str(paths.state_dir)]
+    assert "models--a--b" in reasons[str(paths.log_dir)]

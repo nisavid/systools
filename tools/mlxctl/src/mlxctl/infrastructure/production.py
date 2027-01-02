@@ -68,6 +68,7 @@ from mlxctl.infrastructure.production_host import (
     client_port,
     configured_model_installations,
     default_sampling,
+    files_to_remove,
     kept_items,
     plain,
     planned_client_table,
@@ -516,8 +517,14 @@ def compose_local(
         _DispatcherOwner(
             application,
             OwnedStateRemover(
-                (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir),
-                client_records=paths.state_dir / "clients",
+                partial(
+                    files_to_remove,
+                    paths,
+                    launchd,
+                    config_store,
+                    hub_supply,
+                    resolved_home,
+                ),
                 confirm_stopped=confirm_stopped,
             ),
         )

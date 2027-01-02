@@ -306,6 +306,8 @@ class LocalOperationBackend:
     def _validate_request(self, request: OperationRequest) -> None:
         """Resolve named resources before returning an executable plan."""
         name = request.name
+        if name == "remove":
+            return  # names no resource, and explains a config.toml it cannot use
         config = self._config()
         if name == "runtime.inspect":
             _resource(

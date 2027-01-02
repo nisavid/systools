@@ -475,6 +475,12 @@ class StayingItems:
 
 @dataclass(frozen=True, slots=True)
 class RemovalInventory:
+    """What is there to remove.
+
+    `product_owned_paths` names what the user confirms. `removes` and `stays` also
+    show what may still change before the deletion.
+    """
+
     running_services: tuple[str, ...] = ()
     registered: bool = False
     launch_agent: str | None = None
@@ -486,6 +492,8 @@ class RemovalInventory:
     references: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     unrelated_settings: tuple[str, ...] = ()
     kept: tuple[KeptItem, ...] = ()
+    removes: tuple[RemovedFolder, ...] = ()
+    stays: tuple[StayingItems, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "running_services", tuple(self.running_services))
@@ -515,6 +523,8 @@ class RemovalPlan:
     retained_bytes_estimate: int
     retained_settings: tuple[str, ...]
     kept: tuple[KeptItem, ...] = ()
+    removes: tuple[RemovedFolder, ...] = ()
+    stays: tuple[StayingItems, ...] = ()
 
 
 StepExecutor = Callable[[PlanStep], SetupEvidence]
@@ -813,7 +823,7 @@ class SetupPlanner:
             specs.append(
                 (
                     "state.remove",
-                    "Remove product-owned state",
+                    "Delete the files that mlxctl made",
                     {"paths": inventory.product_owned_paths},
                 )
             )
@@ -831,6 +841,8 @@ class SetupPlanner:
             retained_bytes_estimate=inventory.shared_cache_bytes,
             retained_settings=inventory.unrelated_settings,
             kept=inventory.kept,
+            removes=inventory.removes,
+            stays=inventory.stays,
         )
 
     def apply_removal(

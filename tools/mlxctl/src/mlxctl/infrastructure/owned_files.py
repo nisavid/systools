@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -141,7 +141,9 @@ class Listing:
         )
 
 
-def _config_problem(path: Path) -> str | None:
+def config_problem(path: Path) -> str | None:
+    """Say why a file is not mlxctl's configuration, without changing it."""
+
     try:
         validate_config(tomlkit.parse(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError, KeyError):
@@ -202,7 +204,7 @@ _RULES = (
         r"config\.toml",
         Step.CONFIG,
         lasting=True,
-        check=_config_problem,
+        check=config_problem,
     ),
     _rule(Area.CONFIG, r"config\.toml\.lock", Step.CONFIG_RECORDS),
     _rule(
@@ -392,6 +394,15 @@ class OwnedFiles:
             tuple(stays),
         )
 
+    def writes(self, area: Area, name: str) -> bool:
+        """Say whether mlxctl writes this name in a folder of this area."""
+
+        return (
+            any(rule.area is area and rule.name.fullmatch(name) for rule in self._rules)
+            or any(outer is area and name == inner for outer, inner, _area in _INNER)
+            or (area is Area.CLIENTS and _CLIENT_FILE_NAME.fullmatch(name) is not None)
+        )
+
     def delete(self, item: OwnedItem) -> bool:
         """Delete one item, or leave it if it is no longer what was listed."""
 
@@ -427,6 +438,36 @@ class OwnedFiles:
                 return None
             return f"mlxctl could not delete the empty folder: {error.strerror}."
         return None
+
+    def left(self, failed: Mapping[Path, str]) -> tuple[StayingItems, ...]:
+        """Say what stayed after the deletion.
+
+        `failed` says why folders stay that were empty.
+        """
+
+        listing = self.listing()
+        rows = list(listing.stays)
+        for folder in reversed(listing.folders):
+            entries = [
+                item.path.name for item in listing.items if item.path.parent == folder
+            ]
+            known = any(row.folder == str(folder) for row in rows)
+            if entries:
+                reason = "It was not in the plan that you confirmed."
+            elif folder in failed and not known:
+                reason = failed[folder]
+            else:
+                continue
+            rows.append(
+                StayingItems(
+                    str(folder),
+                    len(entries),
+                    tuple(entries[:_SHOWN_NAMES]),
+                    reason,
+                    None if known else MODE_NOTE,
+                )
+            )
+        return tuple(rows)
 
     def _folders(self) -> dict[Path, _Folder]:
         """Map each distinct folder, with links resolved, to its areas."""
