@@ -451,6 +451,10 @@ its folders is under `Stays`, with the reason:
   the install was cut off at the very end, the folder already has its final name
   but no ownership marker yet. It stays, as does any other folder in `runtimes/`
   without a valid marker, because mlxctl cannot tell that it made it.
+- An installation that holds a mount point stays whole, so that mlxctl deletes
+  nothing on another volume. Unmount it and run `mlxctl remove` again.
+- An archived configuration whose content does not match its name stays, as does a
+  `gateway.token` whose mode is not `0600`.
 - If you adopted a model or runtime, `config.toml` stays, because only that file
   says that you adopted it. Without it, a later removal could delete an adopted
   folder as mlxctl's own. To let the file go, first move the adopted folders that

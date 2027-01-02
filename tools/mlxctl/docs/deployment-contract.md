@@ -76,7 +76,8 @@ own files in the folders below. A rerun plans from what is left.
   ownership records and backups, and deletes the rest. A later setup uses those
   records, so a removal after it can still restore the original values.
 - The LaunchAgent file is deleted only if it is a regular file, not a link, and
-  still matches the record. Otherwise it stays, also when an mlxctl version
+  still matches the record. It is renamed and checked once more first, like the
+  files below. Otherwise it stays, also when an mlxctl version
   without these records installed it. The job is unregistered either way, but
   macOS may register a file that stays again at the next login, inactive.
 
@@ -84,15 +85,17 @@ What removal deletes in the folders:
 
 - It recognizes each file by the name that mlxctl gives it, and the configuration,
   database, and token also by their content. Everything else stays, as does a
-  link. A `config.toml.lock` stays if it is not empty. A folder is deleted only if
-  it is empty.
+  link. A `config.toml.lock` stays if it is not empty, an archived configuration if
+  its SHA-256 is not its name, and a token if its mode is not `0600`. A folder is
+  deleted only if it is empty.
 - A Runtime Installation is deleted whole if its ownership marker is valid. So is
   an unfinished one: a folder that the current user owns, not a link, directly in
   `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
-  Any other folder there stays.
+  Any other folder there stays. So does either kind if it is a mount point or holds
+  one.
 - Just before it deletes a file or a finished installation, removal renames it to
   `.<name>.mlxctl-removing-<32 hexadecimal digits>` and checks that it is still the
-  one that was checked. The configuration, database, token, and lock file must also
+  one that was checked. The configuration and its archive, database, token, and lock file must also
   have the same size and modification time. If not, the entry gets its name back.
   Where that is not possible, for example for a file on a file system without hard
   links, removal fails, and the message has both paths. An entry with such a name
@@ -107,7 +110,8 @@ What removal deletes in the folders:
   and everything in the `kept` list stay, even inside one of the folders. If
   `config.toml` has an adopted model or runtime, wherever it is, the file stays
   too, because only it says that the path is adopted. It goes once nothing in it is
-  adopted.
+  adopted. `runtime adopt` and `model adopt` refuse a path that is in one of the
+  folders, or that holds one of them.
 - If `config.toml` is not a valid mlxctl configuration, removal fails with
   `invalid_config` and deletes nothing. The message names the file, the problem,
   and the environment variable that sets its folder.
