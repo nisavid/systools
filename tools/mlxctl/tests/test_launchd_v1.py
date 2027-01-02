@@ -117,6 +117,18 @@ class TestInstalledPlist:
         assert self.record.digests == {}
         assert "no record" in self.kept_reason()
 
+    def test_identical_plist_from_another_tool_ends_an_older_record(self) -> None:
+        self.adapter.install()
+        written_first = self.plist.read_bytes()
+        newer = self.adapter_for("/opt/mlxctl/bin/mlxd")
+        self.plist.write_bytes(newer.preview())
+
+        newer.install()
+
+        assert "no record" in self.kept_reason(newer)
+        self.plist.write_bytes(written_first)  # the tool goes back to the older one
+        assert "no record" in self.kept_reason(newer)
+
     def test_different_plist_from_another_tool_is_replaced_but_kept(self) -> None:
         self.plist.write_text("another definition")
 

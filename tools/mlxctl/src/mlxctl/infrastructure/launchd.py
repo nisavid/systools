@@ -190,11 +190,13 @@ class LaunchdAdapter:
         digest = hashlib.sha256(payload).hexdigest()
         found, _ = self._installed()
         owned = found is None or found == self._record.digest(self._plist_path)
-        if not owned and found == digest:
-            return self._plist_path
         if not owned:
-            # An older record may match what is written now, so end it first.
-            self._record.record(self._plist_path, None)
+            # An older record may match what is written now, or what another tool
+            # writes later, so end it first.
+            if self._record.digest(self._plist_path) is not None:
+                self._record.record(self._plist_path, None)
+            if found == digest:
+                return self._plist_path
 
         descriptor, temporary_name = tempfile.mkstemp(
             dir=parent, prefix=f".{self._label}.", suffix=".tmp"
