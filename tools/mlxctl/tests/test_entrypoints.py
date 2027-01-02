@@ -58,8 +58,13 @@ def test_remove_refuses_a_relative_folder_before_it_touches_anything(
     monkeypatch.setenv(variable, value)
     before = tree(user)
 
-    for options in ([], ["--yes"], ["--yes", "--json"]):
-        monkeypatch.setattr("sys.argv", ["mlxctl", "remove", *options])
+    for arguments in (
+        ["remove"],
+        ["remove", "--yes"],
+        ["remove", "--yes", "--json"],
+        ["--", "remove"],
+    ):
+        monkeypatch.setattr("sys.argv", ["mlxctl", *arguments])
         with pytest.raises(SystemExit) as exited:
             entrypoints.cli_main()
 
@@ -67,7 +72,7 @@ def test_remove_refuses_a_relative_folder_before_it_touches_anything(
         output = capsys.readouterr()
         message = (
             json.loads(output.out)["error"]["message"]
-            if "--json" in options
+            if "--json" in arguments
             else output.err
         )
         assert f"{variable} is not set to a full path" in message

@@ -26,7 +26,10 @@ def cli_main() -> None:
             tui_launcher=lambda: 0,
         )()
         return
-    if sys.argv[1:2] == ["remove"]:
+    # Click skips one `--` before the command. The options that it takes there only
+    # print help or set up shell completion, so no command follows them.
+    command = sys.argv[2:3] if sys.argv[1:2] == ["--"] else sys.argv[1:2]
+    if command == ["remove"]:
         # Composition creates these folders and sets their permissions, and rejects
         # some relative paths without naming the variable.
         try:
