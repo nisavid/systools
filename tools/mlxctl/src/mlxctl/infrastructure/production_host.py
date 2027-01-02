@@ -47,7 +47,7 @@ from mlxctl.infrastructure.model_supply import (
     shared_cache_root,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort, client_settings
-from mlxctl.infrastructure.owned_files import OwnedFiles, config_problem
+from mlxctl.infrastructure.owned_files import OwnedFiles, config_error
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
 from mlxctl.infrastructure.setup_port import without_empty
 from mlxctl.infrastructure.state_store import OperationalStateStore
@@ -614,15 +614,14 @@ def removable_config(
     if not config_store.exists:
         return validate_config({"schema_version": 1})
     # Reading it through the store would first record it in the store's history.
-    if config_problem(paths.config_file) is not None:
+    if error := config_error(paths.config_file):
         setting = paths.variables[0]
         raise ApplicationError(
             "invalid_config",
-            f"{paths.config_file} is not a valid mlxctl configuration, so mlxctl "
-            f"deleted nothing. {setting} sets the folder that it is in. If the file "
-            f"belongs to another program, set {setting} to the folder that mlxctl "
-            "used before. If it is mlxctl's, correct it: `mlxctl config validate` "
-            "says what is wrong.",
+            f"{paths.config_file} is not a valid mlxctl configuration ({error}), so "
+            f"mlxctl deleted nothing. {setting} sets the folder that it is in. If the "
+            f"file belongs to another program, set {setting} to the folder that mlxctl "
+            "used before. If it is mlxctl's, correct it.",
             next_actions=("mlxctl remove",),
         )
     return config_store.load().value
@@ -653,7 +652,6 @@ def _owned_files(
         home / ".hindsight",
         # A snapshot is in `snapshots/` in the folder of its repository.
         *(item.snapshot_path.parent.parent for item in cache.revisions),
-        *(Path(path) for path in adopted if path),
         *(
             Path(path)
             for item in kept
@@ -665,6 +663,7 @@ def _owned_files(
         paths,
         services={*config.services, *recorded_services},
         protected=protected,
+        adopted=[Path(path) for path in adopted if path],
         removing=removing,
         stopped=stopped,
     )

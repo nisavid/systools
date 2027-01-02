@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tomlkit.exceptions import KeyAlreadyPresent, TOMLKitError
 
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError
@@ -848,3 +849,89 @@ def test_one_folder_in_two_letter_cases_is_listed_once(home: Path) -> None:
     assert listing.stays == ()
     assert len(listing.folders) == 1
     assert len(listing.items) == 2
+
+
+@pytest.mark.parametrize(
+    "inside", ["optiq-1", "optiq-1/bin", f".optiq-1.staging-{TOKEN}/bin", "."]
+)
+def test_the_configuration_stays_while_it_protects_an_adopted_folder(
+    paths: MlxctlPaths, inside: str
+) -> None:
+    fill(paths)
+    adopted = paths.runtime_dir / inside
+    before = sorted(adopted.rglob("*"))
+    files = owned(paths, adopted=[adopted])
+    (row,) = [
+        row for row in files.listing().stays if row.folder == str(paths.config_dir)
+    ]
+    assert row.names == ("config.toml",)
+    assert f"that {adopted} is adopted" in row.reason
+    assert str(paths.config_file) not in files.listing().lasting()
+
+    remove(files)
+    remove(owned(paths, adopted=[adopted]))
+
+    assert sorted(adopted.rglob("*")) == before
+    assert [path.name for path in paths.config_dir.iterdir()] == ["config.toml"]
+
+
+@pytest.mark.parametrize("place", ["data/models/mine", "data/runtimes/mine", "other"])
+def test_the_configuration_goes_if_mlxctl_would_leave_the_adopted_folder_anyway(
+    paths: MlxctlPaths, home: Path, place: str
+) -> None:
+    fill(paths)
+    adopted = home / place
+    adopted.mkdir(parents=True)
+    (adopted / "mine.txt").write_text("mine")
+
+    remove(owned(paths, adopted=[adopted]))
+    remove(owned(paths))
+
+    assert not paths.config_dir.exists()
+    assert (adopted / "mine.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["a = 1\na = 2\n", "[a]\nb = 1\n[a.b]\nc = 1\n", "a = " + "[" * 9999, "\x00"],
+    ids=["duplicate key", "key is a value", "deeply nested", "not TOML"],
+)
+def test_a_configuration_that_cannot_be_parsed_stays(
+    paths: MlxctlPaths, content: str
+) -> None:
+    fill(paths)
+    paths.config_file.write_text(content)
+
+    remove(files := owned(paths))
+
+    assert paths.config_file.read_text() == content
+    assert len(stays(files)[str(paths.config_dir)][0].splitlines()) == 1
+
+
+def test_any_error_of_the_toml_parser_keeps_the_configuration(
+    paths: MlxctlPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill(paths)
+
+    for error in (TOMLKitError("odd"), KeyAlreadyPresent("port"), RecursionError()):
+
+        def fail(_text: str, error: Exception = error) -> None:
+            raise error
+
+        monkeypatch.setattr(owned_files.tomlkit, "parse", fail)
+        assert "config.toml" not in names(owned(paths))
+
+
+def test_a_lock_file_with_content_stays(paths: MlxctlPaths) -> None:
+    fill(paths)
+    lock = paths.config_dir / "config.toml.lock"
+    assert lock.read_bytes() == b""
+    lock.write_text("version = 1\n")
+
+    remove(files := owned(paths))
+
+    assert lock.read_text() == "version = 1\n"
+    assert stays(files)[str(paths.config_dir)] == (
+        "mlxctl's lock file is empty, and this one is not.",
+        ("config.toml.lock",),
+    )

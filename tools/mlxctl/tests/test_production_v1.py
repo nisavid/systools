@@ -1300,6 +1300,7 @@ def test_removal_refuses_a_configuration_of_another_program(
         assert str(paths.config_file) in raised.value.message
         assert f"{variable} sets the folder" in raised.value.message
         assert "private" not in raised.value.message
+        assert "(root contains unknown keys: api_key, theme)" in raised.value.message
 
     assert sorted(tmp_path.rglob("*")) == before
     assert paths.config_file.read_text() == content

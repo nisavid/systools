@@ -1879,3 +1879,42 @@ def test_removal_refuses_a_database_of_another_program(mac: Mac) -> None:
     assert mac.paths.config_file.exists()
     assert mac.paths.runtime_dir.exists()
     own.rename(mac.paths.state_db)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_removal_keeps_an_adopted_installation_however_often_it_runs(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    mac.setup()
+    root = mac.paths.runtime_dir / BUNDLE
+    stage = mac.paths.runtime_dir / f".optiq-9.staging-{'0' * 32}"
+    (stage / "venv").mkdir(parents=True)
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    runtimes = cast(dict, config["runtimes"])
+    for name, path in (("optiq-1-adopted", root), ("optiq-9-adopted", stage / "venv")):
+        runtimes[name] = {
+            **runtimes[BUNDLE].unwrap(),
+            "provenance": "adopted",
+            "root": str(path),
+        }
+        runtimes[name].pop("bundle_id", None)
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+    mac.users = {mac.paths.config_file, root, stage, mac.paths.runtime_dir}
+    before = sorted(mac.paths.runtime_dir.rglob("*"))
+
+    if interrupted:
+        with monkeypatch.context() as patch:
+            patch.setattr(OwnedFiles, "delete_folder", fail_to_delete)
+            with pytest.raises(ApplicationError, match="interrupted here"):
+                mac.confirm(mac.preview("remove"))
+    for _ in range(2):
+        removal = mac.preview("remove")
+        assert "is adopted" in json.dumps(removal["stays"])
+        mac.confirm(removal)
+
+    assert sorted(mac.paths.runtime_dir.rglob("*")) == before
+    assert [path.name for path in mac.paths.config_dir.iterdir()] == ["config.toml"]
+
+
+def fail_to_delete(*_arguments: object) -> None:
+    raise OSError("interrupted here")

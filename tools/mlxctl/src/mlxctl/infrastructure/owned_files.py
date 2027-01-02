@@ -22,6 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import tomlkit
+from tomlkit.exceptions import TOMLKitError
 
 from mlxctl.application.config_schema import validate_config
 from mlxctl.application.dispatch import ApplicationError
@@ -145,13 +146,29 @@ class Listing:
         )
 
 
-def config_problem(path: Path) -> str | None:
-    """Say why a file is not mlxctl's configuration, without changing it."""
+def config_error(path: Path) -> str | None:
+    """Say in one line what is wrong with a configuration, without changing it."""
 
     try:
         validate_config(tomlkit.parse(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError, KeyError):
-        return "It is not a valid mlxctl configuration."
+    except RecursionError:
+        return "it is nested too deeply"
+    except (OSError, ValueError, TypeError, KeyError, TOMLKitError) as error:
+        line = (str(error).splitlines() or [""])[0]
+        shown = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
+        return shown[:200] or type(error).__name__
+    return None
+
+
+def _config_problem(path: Path) -> str | None:
+    if error := config_error(path):
+        return f"It is not a valid mlxctl configuration: {error}"
+    return None
+
+
+def _lock_problem(path: Path) -> str | None:
+    if path.lstat().st_size:
+        return "mlxctl's lock file is empty, and this one is not."
     return None
 
 
@@ -208,9 +225,14 @@ _RULES = (
         r"config\.toml",
         Step.CONFIG,
         lasting=True,
-        check=config_problem,
+        check=_config_problem,
     ),
-    _rule(Area.CONFIG, r"config\.toml\.lock", Step.CONFIG_RECORDS),
+    _rule(
+        Area.CONFIG,
+        r"config\.toml\.lock",
+        Step.CONFIG_RECORDS,
+        check=_lock_problem,
+    ),
     _rule(
         Area.CONFIG,
         r"\.config\.toml\.journal\.jsonl",
@@ -334,13 +356,24 @@ class Protection:
     def refusal(self, target: Path) -> str | None:
         """Say why a path must stay, or nothing if it is not protected."""
 
-        for holder in _holders(target):
-            if path := self._protected.get(_identity(holder)):
-                return f"It is in {path}, which mlxctl does not delete."
-        for end in (target, _actual(target)):
-            if path := self._around.get(_identity(end)):
-                return f"It holds {path}, which mlxctl does not delete."
+        if path := self._holder(target):
+            return f"It is in {path}, which mlxctl does not delete."
+        if path := self._held(target):
+            return f"It holds {path}, which mlxctl does not delete."
         return None
+
+    def match(self, target: Path) -> Path | None:
+        """Return a protected path that the target is in, or that it holds."""
+
+        return self._holder(target) or self._held(target)
+
+    def _holder(self, target: Path) -> Path | None:
+        identities = (_identity(holder) for holder in _holders(target))
+        return next(filter(None, map(self._protected.get, identities)), None)
+
+    def _held(self, target: Path) -> Path | None:
+        identities = (_identity(end) for end in (target, _actual(target)))
+        return next(filter(None, map(self._around.get, identities)), None)
 
 
 @contextmanager
@@ -369,7 +402,8 @@ class OwnedFiles:
     """List and delete what mlxctl made in its four folders.
 
     `services` names the services whose logs mlxctl wrote. `protected` holds paths
-    that stay even inside something that mlxctl made. `removing` names client
+    that stay even inside something that mlxctl made. So do the `adopted` paths,
+    which only the configuration names. `removing` names client
     integrations that an earlier step still has to remove. `stopped` says that mlxd
     is known to be gone.
     """
@@ -380,6 +414,7 @@ class OwnedFiles:
         *,
         services: Collection[str] = (),
         protected: Iterable[Path] = (),
+        adopted: Collection[Path] = (),
         removing: Collection[str] = (),
         stopped: bool = False,
     ) -> None:
@@ -394,8 +429,9 @@ class OwnedFiles:
         clients = paths.state_dir / "clients"
         self._has_records = has_client_records(clients, removing=removing)
         self._protection = Protection(
-            (*protected, *((clients,) if self._has_records else ()))
+            (*protected, *adopted, *((clients,) if self._has_records else ()))
         )
+        self._adopted = Protection(adopted)
 
     def listing(self) -> Listing:
         folders = self._folders()
@@ -578,16 +614,12 @@ class OwnedFiles:
                 "No record says what it is for. It can be the only copy of a "
                 "client's original settings."
             )
-        for rule in self._rules:
-            if (
-                rule.area not in folder.areas
-                or rule.name.fullmatch(path.name) is None
-                or not rule.kind(status.st_mode)
-            ):
-                continue
+        if rule := self._rule(folder, path, status.st_mode):
             problem = self._refusal(path)
             if problem is None and rule.check is not None:
                 problem = rule.check(path)
+            if problem is None and rule.step is Step.CONFIG:
+                problem = self._config_use()
             if problem is not None:
                 return problem
             if (
@@ -603,6 +635,37 @@ class OwnedFiles:
                 (status.st_dev, status.st_ino),
             )
         return UNRECOGNIZED
+
+    def _rule(self, folder: _Folder, path: Path, mode: int) -> _Rule | None:
+        for rule in self._rules:
+            if (
+                rule.area in folder.areas
+                and rule.name.fullmatch(path.name)
+                and rule.kind(mode)
+            ):
+                return rule
+        return None
+
+    def _config_use(self) -> str | None:
+        """Say why the configuration must stay, if only it protects something.
+
+        Without it, a later removal would not know that a path is adopted, and would
+        delete what it now leaves.
+        """
+
+        for folder in self._folders().values():
+            for name in sorted(os.listdir(folder.path)):
+                path = folder.path / name
+                adopted = self._adopted.match(path)
+                if adopted is None:
+                    continue
+                rule = self._rule(folder, path, path.lstat().st_mode)
+                if rule and (rule.check is None or rule.check(path) is None):
+                    return (
+                        f"Only this file says that {adopted} is adopted. Without it, "
+                        f"a later removal would delete {path}."
+                    )
+        return None
 
 
 def _rows(folder: _Folder, reasons: dict[str, list[str]]) -> Iterator[StayingItems]:
