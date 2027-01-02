@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
+import psutil
 import pytest
 import tomlkit
 from huggingface_hub import scan_cache_dir
@@ -49,6 +50,7 @@ from mlxctl.infrastructure.runtime_supply import (
 from mlxctl.infrastructure.setup_port import OperationalSetupEvidenceStore
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supervisor_v1 import PressureLevel, ProcessIdentity
+from mlxctl.infrastructure.system_adapters import birth_token
 
 GIB = 1024**3
 BUNDLE = "optiq-0.3.3-py313-macos-arm64"
@@ -91,6 +93,7 @@ class Mac:
         self.model_downloads = 0
         self.launches: list[tuple[str, ...]] = []
         self.surviving: dict[int, FakeProcess] = {}
+        self.unstoppable = False
         self.load_seconds = 0.0
         self.requests = 0
         self.upstream_port: int | None = None
@@ -98,6 +101,33 @@ class Mac:
         self.registered = False
         self._daemon: threading.Thread | None = None
         self._stop_daemon: Callable[[], None] = lambda: None
+
+    def process(self, pid: int) -> psutil.Process:
+        """What psutil finds when mlxctl looks for a process by itself."""
+
+        process = self.surviving.get(pid)
+        if process is None or process.poll() is not None:
+            raise psutil.NoSuchProcess(pid)
+
+        def end() -> None:
+            if not self.unstoppable:
+                process.terminate()
+
+        def wait(timeout: float) -> None:
+            if process.poll() is None:
+                raise psutil.TimeoutExpired(timeout, pid)
+
+        return cast(
+            psutil.Process,
+            SimpleNamespace(
+                create_time=lambda: process.started,
+                status=lambda: psutil.STATUS_RUNNING,
+                uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+                terminate=end,
+                kill=end,
+                wait=wait,
+            ),
+        )
 
     # The commands that the user runs
 
@@ -308,6 +338,7 @@ class FakeModelIntelligence:
 class FakeProcess:
     def __init__(self, pid: int) -> None:
         self.pid = pid
+        self.started = float(pid)
         self._exit: int | None = None
 
     def poll(self) -> int | None:
@@ -349,6 +380,9 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
                 production.ProductionLaunchdAdapter,
                 runner=SimpleNamespace(run=mac.launchctl),
             ),
+            "RecordedRuns": partial(
+                production.RecordedRuns, process_factory=mac.process
+            ),
             "SystemSetupPreflight": lambda _paths: mac.preflight,
             "HuggingFaceHubClient": lambda: FakeHub(mac),
             "ModelIntelligence": FakeModelIntelligence,
@@ -357,7 +391,9 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
             "SubprocessRuntimeProbe": FakeRuntimeProbe,
             "MacOSProcessLauncher": lambda **_options: FakeProcesses(mac),
             "MacOSProcessProbe": lambda: SimpleNamespace(
-                identity=lambda process: ProcessIdentity(process.pid, "test"),
+                identity=lambda process: ProcessIdentity(
+                    process.pid, birth_token(process.started)
+                ),
                 identity_matches=lambda _identity: True,
                 is_ready=lambda _endpoint, _timeout: mac.model_is_loaded(),
             ),
@@ -717,18 +753,24 @@ def test_setup_says_why_a_service_cannot_be_started_now(
     assert mac.requests == 2
 
 
-def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
-    mac: Mac,
-) -> None:
-    mac.setup()
+def end_mlxd_alone(mac: Mac) -> FakeProcess:
+    """End mlxd as if it had not stopped the model process."""
+
     store = OperationalStateStore(mac.paths.state_db)
     runs = store.snapshots("service_run")
     (live,) = (item for item in runs if item["state"] == "ready")
     mac.stop_daemon()
-    # As if mlxd had ended without stopping the model process.
     pid = cast(int, live["pid"])
     process = mac.surviving[pid] = FakeProcess(pid)
     store.put_snapshot({**live, "version": "recovered"})
+    return process
+
+
+def test_recovered_run_stops_under_memory_pressure_without_the_model_cache(
+    mac: Mac,
+) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
     shutil.rmtree(mac.home / "hub")
     mac.confirm(mac.preview("supervisor.start"))
     assert process.poll() is None
@@ -1193,3 +1235,86 @@ def test_removal_stops_a_service_deleted_from_the_configuration(mac: Mac) -> Non
     stopped = result["results"]["service.stop"][SERVICE]
     assert stopped["run"]["state"] == "stopped"
     assert not mac.paths.state_dir.exists()
+
+
+def test_removal_stops_a_deleted_service_that_mlxd_did_not_recover(mac: Mac) -> None:
+    mac.setup(**NO_CLIENTS)
+    process = end_mlxd_alone(mac)
+    delete_service_from_config(mac)
+    mac.confirm(mac.preview("supervisor.start"))
+
+    result = mac.confirm(mac.preview("remove"))
+
+    assert result["state"] == "complete"
+    assert process.poll() is not None
+
+
+def test_removal_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    removal = mac.preview("remove")
+    assert ready(removal) == REMOVAL
+
+    result = mac.confirm(removal)
+
+    assert process.poll() is not None
+    assert result["results"]["service.stop"][SERVICE]["already_stopped"] is False
+    assert not mac.paths.state_dir.exists()
+
+
+def test_removal_leaves_a_process_with_a_reused_id_alone(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    process.started += 60
+
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+    assert process.poll() is None
+
+
+def test_removal_keeps_the_record_of_a_process_it_cannot_stop(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    mac.unstoppable = True
+
+    with pytest.raises(ApplicationError, match=r"service\.stop") as raised:
+        mac.confirm(mac.preview("remove"))
+
+    assert raised.value.code == "removal_interrupted"
+    assert f"{SERVICE!r} still runs as PID {process.pid}" in raised.value.message
+    assert mac.paths.state_db.exists()
+    assert mac.paths.config_file.exists()
+
+    mac.unstoppable = False
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+    assert process.poll() is not None
+
+
+def test_removal_looks_for_processes_again_before_it_deletes_records(mac: Mac) -> None:
+    mac.setup()
+    # mlxd records the run as stopped even if the process survives.
+    mac.surviving[1001] = FakeProcess(1001)
+    removal = mac.preview("remove")
+
+    with pytest.raises(ApplicationError, match=r"state\.remove") as raised:
+        mac.confirm(removal)
+
+    assert f"{SERVICE!r} still runs as PID 1001" in raised.value.message
+    assert mac.paths.state_db.exists()
+    mac.surviving.clear()
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+
+def test_supervisor_stop_stops_a_process_that_outlived_mlxd(mac: Mac) -> None:
+    mac.setup()
+    process = end_mlxd_alone(mac)
+    mac.unstoppable = True
+    with pytest.raises(ApplicationError, match=f"PID {process.pid}") as raised:
+        mac.confirm(mac.preview("supervisor.stop"))
+    assert raised.value.code == "service_still_running"
+
+    mac.unstoppable = False
+    result = mac.confirm(mac.preview("supervisor.stop"))
+
+    assert (result["state"], result["already_stopped"]) == ("stopped", False)
+    assert process.poll() is not None

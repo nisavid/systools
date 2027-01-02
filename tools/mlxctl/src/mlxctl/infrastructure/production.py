@@ -73,6 +73,10 @@ from mlxctl.infrastructure.production_host import (
     resolve_uv,
     sampling_profile,
 )
+from mlxctl.infrastructure.recorded_runs import (
+    RecordedRuns,
+    await_supervisor_exit,
+)
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeCatalogue,
     RuntimeInstallation,
@@ -216,6 +220,7 @@ class _LocalSupervisorOwner:
         control_socket: Path,
         state_store: OperationalStateStore,
         config_store: ConfigStore[MlxctlConfig],
+        runs: RecordedRuns,
         *,
         clock: Callable[[], int] | None = None,
     ) -> None:
@@ -224,6 +229,7 @@ class _LocalSupervisorOwner:
         self._control_socket = control_socket
         self._state_store = state_store
         self._config_store = config_store
+        self._runs = runs
         self._clock = clock or SystemClock().time_ns
 
     def execute(
@@ -235,7 +241,7 @@ class _LocalSupervisorOwner:
             ):
                 return self._remote.execute(operation, parameters)
             self._reconcile_stopped()
-            return {"state": "stopped", "already_stopped": True}
+            return self._runs.stop()
         return self._remote.execute(operation, parameters)
 
     def _reconcile_stopped(self) -> None:
@@ -263,22 +269,6 @@ class _LocalSupervisorOwner:
                 "port": config.gateway.port,
             }
         )
-        latest_runs: dict[str, Mapping[str, object]] = {}
-        for run in self._state_store.snapshots("service_run"):
-            service = str(run.get("service", run.get("service_name", "")))
-            if service:
-                latest_runs[service] = run
-        for service, run in latest_runs.items():
-            self._state_store.put_snapshot(
-                {
-                    "kind": "service_run",
-                    "id": str(run["id"]),
-                    "version": self._clock(),
-                    "service": service,
-                    "run_id": str(run.get("run_id", "unknown")),
-                    "state": "stopped",
-                }
-            )
         for operation in self._state_store.operations():
             if operation.get("status") not in {"queued", "running", "resuming"}:
                 continue
@@ -365,10 +355,14 @@ class _SetupSupervisorOwner:
         remote: OperationOwner,
         launchd: LaunchdAdapter,
         activator: LaunchdSupervisorActivator,
+        control_socket: Path,
+        runs: RecordedRuns,
     ) -> None:
         self._remote = remote
         self._launchd = launchd
         self._activator = activator
+        self._control_socket = control_socket
+        self._runs = runs
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
@@ -379,8 +373,7 @@ class _SetupSupervisorOwner:
                 status = self._launchd.bootout()
             return plain(status)
         if operation in {"service.drain", "service.stop"}:
-            if not self._launchd.status().running:
-                return {"state": "stopped", "already_stopped": True}
+            return self._wind_down(operation, parameters)
         elif operation == "supervisor.start":
             # Setup can be the first command run after replacing the installed
             # mlxctl package.  A running launchd process still has the old
@@ -392,6 +385,21 @@ class _SetupSupervisorOwner:
         elif operation == "service.start":
             self._activator.activate()
         return self._remote.execute(operation, parameters)
+
+    def _wind_down(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if self._launchd.status().running or private_socket_ready(self._control_socket):
+            try:
+                return self._remote.execute(operation, parameters)
+            except ApplicationError as error:
+                # mlxd restarted after the service was deleted from the
+                # configuration, so it did not take the service's run over.
+                if error.code != "resource_not_found":
+                    raise
+        if operation == "service.drain":
+            return {"state": "drained"}  # no Gateway sends it requests
+        return self._runs.stop(str(parameters["resource"]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,7 +453,10 @@ def compose_local(
     )
     client = client_port(resolved_home, paths, config_store, credential=credential)
     config_owner = _DeferredOperationOwner()
-    setup_supervisor = _SetupSupervisorOwner(remote, launchd, activator)
+    runs = RecordedRuns(state_store)
+    setup_supervisor = _SetupSupervisorOwner(
+        remote, launchd, activator, paths.control_socket, runs
+    )
     setup = SetupOperationPort(
         _setup_planner(),
         preflight=SystemSetupPreflight(paths),
@@ -473,7 +484,7 @@ def compose_local(
         runtime_supply=remote,
         model_supply=model,
         supervisor=_LocalSupervisorOwner(
-            remote, launchd, paths.control_socket, state_store, config_store
+            remote, launchd, paths.control_socket, state_store, config_store, runs
         ),
         setup=setup,
         clients=client,
@@ -481,11 +492,17 @@ def compose_local(
         state_store=state_store,
         model_intelligence=intelligence,
     )
+
+    def confirm_stopped() -> None:
+        await_supervisor_exit(paths.control_socket)
+        runs.require_gone()
+
     config_owner.bind(
         _DispatcherOwner(
             application,
             OwnedStateRemover(
-                (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)
+                (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir),
+                confirm_stopped=confirm_stopped,
             ),
         )
     )

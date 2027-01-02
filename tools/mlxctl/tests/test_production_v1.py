@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import httpx
+import psutil
 import pytest
 from huggingface_hub import scan_cache_dir
 
@@ -60,6 +61,7 @@ from mlxctl.infrastructure.production_host import (
     resolve_uv,
     tree_size,
 )
+from mlxctl.infrastructure.recorded_runs import RecordedRuns
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import ExactRevisionModelSecurity
 
@@ -72,6 +74,14 @@ class _Port:
     def execute(self, operation, parameters):
         self.calls.append((operation, dict(parameters)))
         return dict(self.result)
+
+
+def _no_process(pid: int) -> psutil.Process:
+    raise psutil.NoSuchProcess(pid)
+
+
+def _recorded_runs(state: OperationalStateStore) -> RecordedRuns:
+    return RecordedRuns(state, process_factory=_no_process)
 
 
 class _Activator:
@@ -207,6 +217,8 @@ class TestProductionComposition:
             remote,
             cast(LaunchdAdapter, _Launchd(running=False)),
             cast(LaunchdSupervisorActivator, activator),
+            Path("/unused/mlxd.sock"),
+            cast(RecordedRuns, None),
         )
         result = owner.execute("supervisor.start", {})
 
@@ -223,6 +235,8 @@ class TestProductionComposition:
             remote,
             cast(LaunchdAdapter, launchd),
             cast(LaunchdSupervisorActivator, activator),
+            Path("/unused/mlxd.sock"),
+            cast(RecordedRuns, None),
         )
         result = owner.execute("supervisor.start", {})
 
@@ -261,6 +275,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -278,6 +293,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -302,6 +318,7 @@ class TestProductionComposition:
                 path,
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -323,6 +340,7 @@ class TestProductionComposition:
                 path,
                 OperationalStateStore(root / "state.db"),
                 ConfigStore(root / "config.toml", validate_config),
+                _recorded_runs(OperationalStateStore(root / "state.db")),
             )
 
             result = owner.execute("supervisor.stop", {})
@@ -382,6 +400,7 @@ class TestProductionComposition:
                 root / "mlxd.sock",
                 state,
                 config,
+                _recorded_runs(state),
                 clock=lambda: next(versions),
             )
 
@@ -730,7 +749,7 @@ class TestProductionComposition:
             owned.mkdir()
             link = root / "link"
             link.symlink_to(owned, target_is_directory=True)
-            remover = OwnedStateRemover((owned,))
+            remover = OwnedStateRemover((owned,), confirm_stopped=lambda: None)
 
             with pytest.raises(ApplicationError, match="outside mlxctl ownership"):
                 remover.execute(

@@ -8,7 +8,7 @@ import plistlib
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -116,8 +116,11 @@ class ProductionLaunchdAdapter(LaunchdAdapter):
 class OwnedStateRemover:
     """Remove only the exact product paths supplied by composition."""
 
-    def __init__(self, owned_paths: Sequence[Path]) -> None:
+    def __init__(
+        self, owned_paths: Sequence[Path], *, confirm_stopped: Callable[[], None]
+    ) -> None:
         self._owned = frozenset(path.expanduser().absolute() for path in owned_paths)
+        self._confirm_stopped = confirm_stopped
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
@@ -134,6 +137,8 @@ class OwnedStateRemover:
             raise ApplicationError(
                 "unsafe_path", "refusing to remove a path outside mlxctl ownership"
             )
+        # The records being deleted are the only way to find these processes.
+        self._confirm_stopped()
         removed = []
         for path in requested:
             if path.is_symlink():

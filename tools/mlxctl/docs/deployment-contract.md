@@ -35,6 +35,26 @@ control socket. Read-only operations never activate it.
 the caller, closes the control service, and lets `mlxd` exit. `launchd` does not
 restart it.
 
+When `mlxd` is not running, `mlxctl supervisor stop` checks the process of every
+recorded Service Run and stops the ones that still run. It fails, and keeps the
+run's record, if one does not stop or cannot be identified.
+
+## Product removal
+
+`mlxctl remove` drains and stops the services, unregisters the LaunchAgent,
+removes its client settings, and deletes the owned paths below. A rerun plans
+from what is left.
+
+- `mlxd` stops its own Service Runs. If `mlxd` is down, or restarted after a
+  running service was deleted from `config.toml`, mlxctl stops the recorded
+  process itself. Before each signal it checks the process ID, the start time,
+  and that the current user owns the process.
+- Before it deletes state, mlxctl waits up to 30 seconds for `mlxd` to close its
+  control socket, then checks the process of every recorded Service Run again.
+- If `mlxd` still answers, or a recorded process still runs or cannot be
+  identified, removal fails with `removal_interrupted` and keeps desired and
+  operational state. The message names each such service and process ID.
+
 ## Owned paths
 
 | Purpose | Default | Environment override |

@@ -427,6 +427,26 @@ the tested runtime; move any that should use the custom one with `mlxctl runtime
 Then run `mlxctl service start NAME`. If guided setup sent you here, run
 `mlxctl setup` again instead, with the options you used before.
 
+## Remove mlxctl
+
+`mlxctl remove` shows its plan, asks you to confirm it, then stops every service,
+unregisters the Supervisor, takes its settings out of your clients, and deletes
+mlxctl's configuration, state, Runtime Installations, and logs. Downloaded
+models stay in the shared Hugging Face cache.
+
+```sh
+mlxctl remove
+```
+
+mlxctl deletes its state only when the process of every recorded Service Run is
+gone. It stops a process that outlived the Supervisor itself, if the process ID,
+start time, and owner all match the record. If a process does not stop, or
+mlxctl cannot tell whether it is still the service, removal stops, names the
+service and process ID, and keeps mlxctl's state. Check the process with
+`ps -p PID`, stop it if it is the service, and run `mlxctl remove` again.
+
+Then uninstall the command with `uv tool uninstall mlxctl`.
+
 ## Understand the resource model
 
 - A **Runtime Definition** describes how mlx-lm, MLX-VLM, or OptiQ is installed,

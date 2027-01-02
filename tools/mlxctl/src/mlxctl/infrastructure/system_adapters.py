@@ -252,14 +252,14 @@ class MacOSProcessProbe:
 
     def identity(self, process: ManagedProcess) -> ProcessIdentity:
         observed = self._process_factory(process.pid)
-        return ProcessIdentity(process.pid, _birth_token(observed.create_time()))
+        return ProcessIdentity(process.pid, birth_token(observed.create_time()))
 
     def identity_matches(self, identity: ProcessIdentity) -> bool:
         try:
             process = self._process_factory(identity.pid)
             if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                 return False
-            return _birth_token(process.create_time()) == identity.birth_token
+            return birth_token(process.create_time()) == identity.birth_token
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             return False
 
@@ -638,7 +638,7 @@ def _validate_argv(argv: Sequence[str]) -> tuple[str, ...]:
     return exact
 
 
-def _birth_token(created_at: float) -> str:
+def birth_token(created_at: float) -> str:
     return f"psutil-create-time:{float(created_at).hex()}"
 
 
