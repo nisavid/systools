@@ -1807,3 +1807,46 @@ def test_removal_refuses_a_configuration_of_another_program(mac: Mac) -> None:
     assert (mac.home / ".codex/config.toml").exists()
     assert mac.paths.runtime_dir.exists()
     mac.paths.config_file.write_text(own)
+
+
+def test_removal_lists_in_the_terminal_what_goes_and_what_stays(mac: Mac) -> None:
+    mac.setup()
+    mine = {
+        mac.paths.log_dir / name for name in ("a.txt", "b\x1b[2J\n.txt", ".DS_Store")
+    }
+    for path in mine:
+        path.write_text("mine")
+    unmarked = mac.paths.runtime_dir / "optiq-old"
+    unmarked.mkdir()
+    mac.users = {*mine, unmarked, mac.paths.runtime_dir}
+
+    plan = (
+        CliRunner()
+        .invoke(
+            build_cli(
+                mac._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+            ),
+            ["remove"],
+            input="n\n",
+        )
+        .output
+    )
+
+    deletes = plan[plan.index("\nDeletes:\n") : plan.index("\nStays:\n")]
+    stays = plan[plan.index("\nStays:\n") :]
+    assert f"  {mac.paths.config_dir} (only if empty)\n" in deletes
+    assert "    config.toml (" in deletes
+    assert f"    {BUNDLE} (" in deletes
+    assert "a.txt" not in deletes
+    assert f"  {mac.paths.log_dir}: 3 items\n" in stays
+    assert r"    .DS_Store, a.txt, b\x1b[2J\n.txt" in stays
+    assert "\x1b[2J" not in plan
+    assert f"  {mac.paths.runtime_dir}: 1 item\n    optiq-old\n" in stays
+    assert stays.count("mode 0700") == 3  # the logs, data, and runtimes folders
+
+    result = mac.type("remove", "--yes")
+
+    assert "\nDeletes:\n" not in result
+    assert f"  {mac.paths.log_dir}: 3 items\n" in result[result.index("\nStays:\n") :]
+    assert all(path.read_text() == "mine" for path in mine)
+    assert "Stays:" not in mac.type("status")
