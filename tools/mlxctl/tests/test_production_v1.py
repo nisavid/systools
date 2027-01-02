@@ -579,10 +579,18 @@ class TestProductionComposition:
                     OperationRequest("model.adopt", parameters)
                 )
 
+            runtime = {"runtime": "optiq", "path": str(snapshot)}
+            with pytest.raises(Exception, match="mlxctl-owned"):
+                local.application.dispatcher.preview(
+                    OperationRequest("runtime.adopt", runtime)
+                )
+
             daemon = compose_daemon(paths=paths, home=root)
             router = daemon._router_factory(lambda: None)
             with pytest.raises(ApplicationError, match="mlxctl-owned"):
                 router.execute("model.adopt", parameters)
+            with pytest.raises(ApplicationError, match="mlxctl-owned"):
+                router.execute("runtime.adopt", runtime)
 
     def test_launchd_definition_is_inactive_and_uses_private_module_target(
         self,

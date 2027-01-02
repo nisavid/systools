@@ -55,6 +55,12 @@ class MlxctlPaths:
         ):
             _prepare_private_directory(path)
 
+    @property
+    def owned_dirs(self) -> tuple[Path, Path, Path, Path]:
+        """Return the folders that mlxctl writes to, and that removal empties."""
+
+        return self.config_dir, self.state_dir, self.data_dir, self.log_dir
+
     def require_removable(self) -> None:
         """Refuse removal unless every folder is an absolute path as written.
 
@@ -62,10 +68,9 @@ class MlxctlPaths:
         expands a `~` that the shell left alone.
         """
 
-        folders = (self.config_dir, self.state_dir, self.data_dir, self.log_dir)
         wrong = [
             variable
-            for variable, folder in zip(self.variables, folders, strict=True)
+            for variable, folder in zip(self.variables, self.owned_dirs, strict=True)
             if not folder.is_absolute()
         ]
         if wrong:

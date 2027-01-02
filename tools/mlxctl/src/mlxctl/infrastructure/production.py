@@ -102,6 +102,7 @@ from mlxctl.infrastructure.supply_ports import (
     ModelSupplyPort,
     RuntimeSupplyPort,
     inspect_adopted_snapshot,
+    refuse_owned_runtime,
     verify_adopted_snapshot,
 )
 from mlxctl.infrastructure.system_adapters import (
@@ -213,6 +214,24 @@ class _ActivatingOperationOwner:
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]:
         self._activator.activate()
+        return self._remote.execute(operation, parameters)
+
+
+class _LocalRuntimeSupply:
+    """Refuse an adoption in the preview, before the daemon refuses it too."""
+
+    def __init__(
+        self, remote: OperationOwner, *, adoption_forbidden_roots: tuple[Path, ...]
+    ) -> None:
+        self._remote = remote
+        self._adoption_forbidden_roots = adoption_forbidden_roots
+
+    def check_adoption(self, path: str) -> None:
+        refuse_owned_runtime(path, self._adoption_forbidden_roots)
+
+    def execute(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
         return self._remote.execute(operation, parameters)
 
 
@@ -458,12 +477,7 @@ def compose_local(
         hub_supply,
         remote,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     client = client_port(resolved_home, paths, config_store, credential=credential)
     config_owner = _DeferredOperationOwner()
@@ -501,7 +515,9 @@ def compose_local(
     application = compose_application(
         paths=paths,
         activator=activator,
-        runtime_supply=remote,
+        runtime_supply=_LocalRuntimeSupply(
+            remote, adoption_forbidden_roots=paths.owned_dirs
+        ),
         model_supply=model,
         supervisor=_LocalSupervisorOwner(
             remote, launchd, paths.control_socket, state_store, config_store, runs
@@ -605,6 +621,7 @@ def compose_daemon(
         config_store,
         paths.runtime_dir,
         catalogue=catalogue,
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     hub_supply = ModelSupply(HuggingFaceHubClient())
     security = ExactRevisionModelSecurity(
@@ -615,12 +632,7 @@ def compose_daemon(
         hub_supply,
         config_store,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
 
     def load_config() -> MlxctlConfig:

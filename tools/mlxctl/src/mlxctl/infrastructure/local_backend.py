@@ -255,6 +255,10 @@ class LocalOperationBackend:
                 )
                 resolved["target"] = _plain(revision)
             resolved["current_installation"] = installation_name
+        elif request.name == "runtime.adopt":
+            check_adoption = getattr(self._runtime_supply, "check_adoption", None)
+            if callable(check_adoption):
+                check_adoption(str(parameters["path"]))
         elif request.name == "runtime.install":
             runtime = str(parameters.get("runtime", ""))
             channel = str(

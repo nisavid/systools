@@ -69,6 +69,29 @@ class AdoptedSnapshotObservation:
     fingerprint: str
 
 
+def refuse_owned_path(
+    path: Path, owned_roots: Iterable[str | Path], kind: str, advice: str
+) -> None:
+    """Refuse to adopt what mlxctl's own folders hold, or what holds one of them.
+
+    `mlxctl remove` deletes what is in those folders.
+    """
+
+    if any(_paths_overlap(path, Path(root)) for root in owned_roots):
+        raise SupplyPortError(
+            f"adopted {kind} path overlaps mlxctl-owned data; {advice} outside "
+            "mlxctl config, state, data, and log roots"
+        )
+
+
+def refuse_owned_runtime(path: str, owned_roots: Iterable[str | Path]) -> None:
+    """Refuse to adopt a runtime environment in or around mlxctl's folders."""
+
+    refuse_owned_path(
+        Path(path).expanduser(), owned_roots, "runtime", "use an environment"
+    )
+
+
 def inspect_adopted_snapshot(
     path: str | Path,
     *,
@@ -86,12 +109,7 @@ def inspect_adopted_snapshot(
     except OSError as error:
         raise SupplyPortError(f"adopted model path is unavailable: {root}") from error
     root = resolved_root
-    for owned_root in forbidden_roots:
-        if _paths_overlap(root, Path(owned_root)):
-            raise SupplyPortError(
-                "adopted model path overlaps mlxctl-owned data; move the snapshot "
-                "outside mlxctl config, state, data, and log roots"
-            )
+    refuse_owned_path(root, forbidden_roots, "model", "move the snapshot")
     for cached_root in cached_roots:
         if _paths_overlap(root, Path(cached_root)):
             raise SupplyPortError(
@@ -501,8 +519,10 @@ class RuntimeSupplyPort:
         catalogue: RuntimeCatalogue | None = None,
         planner: RuntimeChangePlanner | None = None,
         filesystem: RuntimeFilesystem | None = None,
+        adoption_forbidden_roots: tuple[str | Path, ...] = (),
     ) -> None:
         self._manager = manager
+        self._adoption_forbidden_roots = adoption_forbidden_roots
         self._config_store = config_store
         self._installation_root = _prepare_runtime_root(installation_root)
         self._catalogue = catalogue or RuntimeCatalogue.load_builtin()
@@ -644,6 +664,7 @@ class RuntimeSupplyPort:
     def _adopt(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         runtime = _required(parameters, "runtime")
         path = Path(_required(parameters, "path"))
+        refuse_owned_runtime(str(path), self._adoption_forbidden_roots)
         installation = self._manager.adopt_custom(runtime, path)
         plan = _runtime_intent_plan(
             "adopt",

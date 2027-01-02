@@ -95,6 +95,9 @@ installation = "qwen"
 
 
 class _NeverCalled:
+    def check_adoption(self, path: str) -> None:
+        """Previewing an adoption checks its path, and calls nothing else."""
+
     def __getattr__(self, name):
         raise AssertionError(f"unexpected port call: {name}")
 

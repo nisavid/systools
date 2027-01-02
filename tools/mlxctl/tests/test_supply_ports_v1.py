@@ -764,6 +764,31 @@ route = "coding"
 
         assert files.removed == []
 
+    def test_runtime_adoption_refuses_paths_in_or_around_mlxctl_folders(self) -> None:
+        manager = FakeRuntimeManager(self.root / "runtimes")
+        owned = self.root / "owned"
+        (owned / "runtimes/mine").mkdir(parents=True)
+        (self.root / "link").symlink_to(owned / "runtimes/mine")
+        port = RuntimeSupplyPort(
+            cast(RuntimeManager, manager),
+            self.store,
+            self.root / "runtimes",
+            adoption_forbidden_roots=(owned / "runtimes",),
+        )
+        before = self.store.load().value.runtimes
+
+        for path in (
+            owned / "runtimes/mine",
+            owned / "runtimes",
+            owned,
+            self.root / "link",
+            owned / "other/../runtimes/mine",
+        ):
+            with pytest.raises(SupplyPortError, match="mlxctl-owned"):
+                port.execute("runtime.adopt", {"runtime": "optiq", "path": str(path)})
+
+        assert self.store.load().value.runtimes == before
+
     def test_runtime_remove_requires_a_direct_owned_child_and_exact_marker(
         self,
     ) -> None:
