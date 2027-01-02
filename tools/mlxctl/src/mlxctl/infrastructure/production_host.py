@@ -42,7 +42,7 @@ from mlxctl.infrastructure.model_supply import (
     ModelRevision,
     ModelSupply,
 )
-from mlxctl.infrastructure.operation_ports import ClientOperationPort
+from mlxctl.infrastructure.operation_ports import ClientOperationPort, client_settings
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
 from mlxctl.infrastructure.state_store import OperationalStateStore
 
@@ -178,32 +178,190 @@ class GatewayVerificationPort:
         if operation != "verify.request":
             raise ApplicationError("operation_unavailable", operation)
         endpoint = str(parameters["endpoint"]).rstrip("/")
-        response = httpx.post(
-            endpoint + "/chat/completions",
-            json={
-                "model": str(parameters["model"]),
-                "messages": [{"role": "user", "content": str(parameters["request"])}],
-                "temperature": 0,
-                "max_tokens": 16,
-            },
-            headers=(
-                {"authorization": self._credential.authorization_header()}
-                if self._credential is not None
-                else None
-            ),
-            timeout=120.0,
-            follow_redirects=False,
-            trust_env=False,
-        )
-        response.raise_for_status()
-        payload = response.json()
         try:
-            text = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise RuntimeError(
-                "Gateway returned an invalid chat-completions response"
+            response = httpx.post(
+                endpoint + "/chat/completions",
+                json={
+                    "model": str(parameters["model"]),
+                    "messages": [
+                        {"role": "user", "content": str(parameters["request"])}
+                    ],
+                    "temperature": 0,
+                    "max_tokens": 16,
+                },
+                headers=(
+                    {"authorization": self._credential.authorization_header()}
+                    if self._credential is not None
+                    else None
+                ),
+                timeout=120.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        except httpx.ConnectError as error:
+            raise ApplicationError(
+                "gateway_unreachable", f"nothing answers at {endpoint} ({error})"
             ) from error
-        return {"ok": response.is_success, "text": str(text).strip()}
+        response.raise_for_status()
+        return {"ok": response.is_success, "text_in": _field_with_text(response)}
+
+
+def _field_with_text(response: httpx.Response) -> str:
+    """Name the message field that holds the text a completion generated.
+
+    A thinking model can spend the whole token limit on reasoning. mlx-lm then
+    leaves out ``message.content`` and returns only ``message.reasoning``. The
+    text itself stays out of setup results, which are displayed and stored.
+    """
+
+    invalid = "Gateway returned an invalid chat-completions response: "
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise RuntimeError(invalid + "it is not JSON") from error
+    choices = payload.get("choices") if isinstance(payload, Mapping) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(invalid + "it has no choices")
+    message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+    if not isinstance(message, Mapping):
+        # A malformed remote response is a Gateway failure, not a caller type error.
+        raise RuntimeError(invalid + "its first choice has no message")  # noqa: TRY004
+    for name in ("content", "reasoning"):
+        text = message.get(name)
+        if text is not None and not isinstance(text, str):
+            raise RuntimeError(invalid + f"message.{name} is not text")
+        if text and text.strip():
+            return name
+    raise RuntimeError(
+        "the model generated no text: message.content and message.reasoning "
+        "are both missing or empty in the Gateway's response"
+    )
+
+
+def client_configuration(
+    config: MlxctlConfig,
+    name: str,
+    parameters: Mapping[str, object],
+    stored: ClientSettings | None,
+    credential_path: Path,
+) -> ClientConfiguration:
+    """Resolve what a Client Integration is configured with, without side effects."""
+
+    service_key = str(parameters.get("service") or (stored.service if stored else ""))
+    service = config.services.get(service_key)
+    if service is None:
+        service = next(
+            (
+                item
+                for item in config.services.values()
+                if str(item.route) == service_key
+            ),
+            None,
+        )
+    if service is None:
+        raise ValueError(f"unknown Inference Service or Gateway route: {service_key!r}")
+    endpoint = str(
+        parameters.get("endpoint")
+        or f"http://{config.gateway.host}:{config.gateway.port}/v1"
+    )
+    alias = config.aliases[str(service.model_alias)]
+    model = config.models[alias.installation_name]
+    repository = model.revision.repository
+    revision = model.revision.revision
+    raw_sampling = parameters.get("sampling_profiles")
+    if not isinstance(raw_sampling, Mapping):
+        raw_sampling = stored.sampling if stored is not None else {}
+    if not raw_sampling:
+        raw_sampling = default_sampling(repository, revision, name)
+    sampling = {
+        str(profile): sampling_profile(value) for profile, value in raw_sampling.items()
+    }
+    display_name = (
+        "Qwen3.6 35B A3B OptiQ 4-bit"
+        if repository == "mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit"
+        else repository.rsplit("/", 1)[-1]
+    )
+    context_window = coherent_client_context(
+        service.options.get("max_context"),
+        parameters.get("context_window", stored.context_window if stored else None),
+    )
+    stored_codex_provider = stored.provider if stored and name == "codex" else None
+    if stored_codex_provider in {None, "mlxctl-local"}:
+        stored_codex_provider = "mlx-local"
+    return ClientConfiguration(
+        gateway_endpoint=endpoint,
+        service_name=str(service.route),
+        context_window=context_window,
+        sampling_profiles=sampling,
+        codex_provider_id=str(
+            parameters.get(
+                "provider",
+                stored_codex_provider,
+            )
+        ),
+        hindsight_provider=str(
+            parameters.get(
+                "provider",
+                stored.provider if stored and name == "hindsight" else "openai",
+            )
+        ),
+        max_concurrent=int(
+            cast(
+                int | str,
+                parameters.get(
+                    "max_concurrent",
+                    stored.max_concurrent if stored and stored.max_concurrent else 1,
+                ),
+            )
+        ),
+        credential_path=credential_path,
+        service_identity=str(service.name),
+        codex_model=(
+            CodexModelMetadata(
+                slug=str(service.route),
+                display_name=display_name,
+                description=f"Local mlxctl-managed route for {repository}.",
+            )
+            if name == "codex"
+            else None
+        ),
+    )
+
+
+def client_table(value: ClientSettings) -> dict[str, object]:
+    """Return a Client Integration as its desired-state table."""
+
+    table: dict[str, object] = {
+        "kind": value.kind,
+        "service": value.service,
+        "profile": value.profile,
+        "context_window": value.context_window,
+        "provider": value.provider,
+        "max_concurrent": value.max_concurrent,
+    }
+    table = {key: item for key, item in table.items() if item is not None}
+    table["sampling"] = {
+        profile: {
+            field.name: getattr(settings, field.name)
+            for field in fields(settings)
+            if getattr(settings, field.name) is not None
+        }
+        for profile, settings in value.sampling.items()
+    }
+    return table
+
+
+def planned_client_table(
+    config: MlxctlConfig, parameters: Mapping[str, object], credential_path: Path
+) -> dict[str, object]:
+    """Return the table that `client.configure` would write for these parameters."""
+
+    name = str(parameters["client"])
+    stored = config.clients.get(name)
+    configuration = client_configuration(
+        config, name, parameters, stored, credential_path
+    )
+    return client_table(client_settings(name, parameters, configuration, stored))
 
 
 def client_port(
@@ -235,93 +393,11 @@ def client_port(
             if config_store.exists
             else validate_config({"schema_version": 1})
         )
-        service_key = str(
-            parameters.get("service") or (stored.service if stored else "")
+        resolved = client_configuration(
+            config, name, parameters, stored, paths.gateway_credential
         )
-        service = config.services.get(service_key)
-        if service is None:
-            service = next(
-                (
-                    item
-                    for item in config.services.values()
-                    if str(item.route) == service_key
-                ),
-                None,
-            )
-        if service is None:
-            raise ValueError(
-                f"unknown Inference Service or Gateway route: {service_key!r}"
-            )
-        endpoint = str(
-            parameters.get("endpoint")
-            or f"http://{config.gateway.host}:{config.gateway.port}/v1"
-        )
-        alias = config.aliases[str(service.model_alias)]
-        model = config.models[alias.installation_name]
-        repository = model.revision.repository
-        revision = model.revision.revision
-        raw_sampling = parameters.get("sampling_profiles")
-        if not isinstance(raw_sampling, Mapping):
-            raw_sampling = stored.sampling if stored is not None else {}
-        if not raw_sampling:
-            raw_sampling = default_sampling(repository, revision, name)
-        sampling = {
-            str(profile): sampling_profile(value)
-            for profile, value in raw_sampling.items()
-        }
         gateway_credential.load_or_create()
-        display_name = (
-            "Qwen3.6 35B A3B OptiQ 4-bit"
-            if repository == "mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit"
-            else repository.rsplit("/", 1)[-1]
-        )
-        context_window = coherent_client_context(
-            service.options.get("max_context"),
-            parameters.get("context_window", stored.context_window if stored else None),
-        )
-        stored_codex_provider = stored.provider if stored and name == "codex" else None
-        if stored_codex_provider in {None, "mlxctl-local"}:
-            stored_codex_provider = "mlx-local"
-        return ClientConfiguration(
-            gateway_endpoint=endpoint,
-            service_name=str(service.route),
-            context_window=context_window,
-            sampling_profiles=sampling,
-            codex_provider_id=str(
-                parameters.get(
-                    "provider",
-                    stored_codex_provider,
-                )
-            ),
-            hindsight_provider=str(
-                parameters.get(
-                    "provider",
-                    stored.provider if stored and name == "hindsight" else "openai",
-                )
-            ),
-            max_concurrent=int(
-                cast(
-                    int | str,
-                    parameters.get(
-                        "max_concurrent",
-                        stored.max_concurrent
-                        if stored and stored.max_concurrent
-                        else 1,
-                    ),
-                )
-            ),
-            credential_path=paths.gateway_credential,
-            service_identity=str(service.name),
-            codex_model=(
-                CodexModelMetadata(
-                    slug=str(service.route),
-                    display_name=display_name,
-                    description=f"Local mlxctl-managed route for {repository}.",
-                )
-                if name == "codex"
-                else None
-            ),
-        )
+        return resolved
 
     def record(name: str, value: ClientSettings | None) -> None:
         if not config_store.exists:
@@ -332,26 +408,7 @@ def client_port(
             if value is None:
                 clients.pop(name, None)
                 return
-            table = tomlkit.table()
-            table["kind"] = value.kind
-            table["service"] = value.service
-            if value.profile is not None:
-                table["profile"] = value.profile
-            if value.context_window is not None:
-                table["context_window"] = value.context_window
-            table["provider"] = value.provider
-            if value.max_concurrent is not None:
-                table["max_concurrent"] = value.max_concurrent
-            sampling = tomlkit.table()
-            for profile, profile_value in value.sampling.items():
-                settings_table = tomlkit.table()
-                for field in fields(profile_value):
-                    item = getattr(profile_value, field.name)
-                    if item is not None:
-                        settings_table[field.name] = item
-                sampling[profile] = settings_table
-            table["sampling"] = sampling
-            clients[name] = table
+            clients[name] = tomlkit.item(client_table(value))
 
         config_store.edit(edit)
 
@@ -433,16 +490,17 @@ def removal_inventory(
         if config_store.exists
         else validate_config({"schema_version": 1})
     )
+    # Every state a run went through is kept, so only the latest one is current.
+    run_states = {
+        str(item["service"]): item.get("state")
+        for item in OperationalStateStore(paths.state_db).snapshots("service_run")
+        if item.get("service")
+    }
     running = tuple(
         sorted(
-            {
-                str(item.get("service", ""))
-                for item in OperationalStateStore(paths.state_db).snapshots(
-                    "service_run"
-                )
-                if item.get("state") in {"starting", "ready", "unhealthy"}
-                and item.get("service")
-            }
+            service
+            for service, state in run_states.items()
+            if state in {"starting", "ready", "unhealthy", "stopping"}
         )
     )
     owned = tuple(
@@ -664,15 +722,27 @@ def optional_string(value: object) -> str | None:
 
 
 def tree_size(root: Path) -> int:
-    if not root.exists() or root.is_symlink():
+    """Add up the regular files under a path, skipping any that disappear."""
+
+    if root.is_symlink():
         return 0
-    if root.is_file():
-        return root.stat().st_size
+    if not root.is_dir():
+        return _file_size(root)
+    # Unlike Path.rglob on Python 3.11 and 3.12, os.walk skips a folder that
+    # disappears before it is read.
     return sum(
-        item.stat().st_size
-        for item in root.rglob("*")
-        if item.is_file() and not item.is_symlink()
+        _file_size(Path(folder, name))
+        for folder, _folders, names in os.walk(root)
+        for name in names
     )
+
+
+def _file_size(path: Path) -> int:
+    try:
+        status = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    return status.st_size if stat.S_ISREG(status.st_mode) else 0
 
 
 def plain(value: object) -> dict[str, object]:

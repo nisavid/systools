@@ -16,6 +16,7 @@ from typing import Protocol, cast
 import tomlkit
 
 from mlxctl.application.config_schema import ConfiguredRuntime, MlxctlConfig
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.model_intelligence import (
     ModelIntelligence,
@@ -553,10 +554,17 @@ class RuntimeSupplyPort:
                     "publish desired state",
                 ),
             )
+            lock_sha256 = bundle.lock_sha256
+            if parameters.get("accept_existing") is True:
+                existing = self._existing_tested(bundle.bundle_id)
+                if existing is not None:
+                    return {
+                        **_runtime_result(existing, plan),
+                        "lock_sha256": lock_sha256,
+                    }
             installation = self._manager.install_tested(
                 bundle.bundle_id, self._installation_root
             )
-            lock_sha256 = bundle.lock_sha256
         elif channel == "custom":
             if version is None:
                 raise SupplyPortError("custom runtime installation requires version")
@@ -585,6 +593,48 @@ class RuntimeSupplyPort:
         result = _runtime_result(installation, plan)
         result["lock_sha256"] = lock_sha256
         return result
+
+    def _existing_tested(self, bundle_id: str) -> RuntimeInstallation | None:
+        """Return the bundle's installation if its folder and packages check out.
+
+        The folder is checked before anything in it runs. An installation that
+        mlxctl finished but never registered is registered now. One that fails is
+        an error if it is registered, because services may use it. Otherwise it is
+        left to the normal install, which reports the folder that is in its way.
+        """
+
+        runtimes = (
+            self._config_store.load().value.runtimes
+            if self._config_store.exists
+            else {}
+        )
+        registered = (
+            _runtime_installation(runtimes, bundle_id)
+            if bundle_id in runtimes
+            else None
+        )
+        try:
+            self._validate_managed_installation(
+                bundle_id, self._installation_root / bundle_id
+            )
+            verified = self._manager.verify_tested(bundle_id, self._installation_root)
+            if registered is not None and registered != replace(
+                verified, capabilities=registered.capabilities
+            ):
+                raise SupplyPortError("it differs from its record in desired state")
+        except (OSError, ValueError) as error:
+            if registered is None:
+                return None
+            raise ApplicationError(
+                "runtime_unusable",
+                f"Runtime Installation {bundle_id} is registered but cannot be "
+                f"used: {error}",
+            ) from error
+        if verified != registered:
+            # Not registered yet, or registered by an mlxctl version that knew
+            # other launch options.
+            self.persist_runtime(self._config_store, verified)
+        return verified
 
     def _adopt(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         runtime = _required(parameters, "runtime")
@@ -703,7 +753,9 @@ class RuntimeSupplyPort:
             )
         _require_confirmed(parameters, "runtime removal")
         if installation.provenance != "adopted":
-            self._validate_managed_installation(installation)
+            self._validate_managed_installation(
+                installation.installation_id, installation.root
+            )
             self._filesystem.remove(installation.root)
         self._remove_runtime_record(resource)
         return {
@@ -735,7 +787,9 @@ class RuntimeSupplyPort:
             _require_confirmed(parameters, "runtime pruning")
         for installation in candidates:
             if installation.provenance != "adopted":
-                self._validate_managed_installation(installation)
+                self._validate_managed_installation(
+                    installation.installation_id, installation.root
+                )
         for installation in candidates:
             if installation.provenance != "adopted":
                 self._filesystem.remove(installation.root)
@@ -789,11 +843,11 @@ class RuntimeSupplyPort:
         else:
             os.close(descriptor)
 
-    def _validate_managed_installation(self, installation: RuntimeInstallation) -> None:
+    def _validate_managed_installation(self, installation_id: str, path: Path) -> None:
+        """Check the folder and its ownership marker without running anything."""
+
         root = _validate_runtime_directory(
-            installation.root,
-            self._installation_root,
-            installation.installation_id,
+            path, self._installation_root, installation_id
         )
         marker = root / ".mlxctl-runtime-owner.json"
         try:
@@ -818,7 +872,7 @@ class RuntimeSupplyPort:
         if len(raw) > 16 * 1024:
             raise SupplyPortError("runtime ownership marker exceeds the size limit")
         expected = {
-            "installation_id": installation.installation_id,
+            "installation_id": installation_id,
             "owner": "mlxctl",
             "root": str(root),
             "schema_version": 1,
@@ -1746,13 +1800,13 @@ def _validate_runtime_directory(
     candidate = path.expanduser()
     try:
         metadata = candidate.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):  # nor a symlink to one
+            raise SupplyPortError(f"managed runtime is not a directory: {path}")
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as error:
         raise SupplyPortError(
             f"managed runtime directory is missing: {path}"
         ) from error
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-        raise SupplyPortError(f"managed runtime is not a directory: {path}")
     if metadata.st_uid != os.getuid():
         raise SupplyPortError(f"managed runtime is not user-owned: {path}")
     if resolved.parent != installation_root or resolved.name != installation_id:

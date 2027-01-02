@@ -69,9 +69,14 @@ window than the service accepts. The complete resolved values remain visible
 and editable in the CLI and TUI review plan.
 
 mlxctl checks the Mac, renders an editable plan, and asks before changing
-anything. The built-in recommendation currently targets Macs with at least
-48 GiB of unified memory and 24 GiB of free disk. It installs the tested OptiQ
-runtime, pins
+anything. The plan shows each setting that setup adds or replaces, with its
+value before and after. If your configuration or trust grants change while setup
+runs, setup stops, says what changed, and keeps what it has installed.
+
+The built-in recommendation currently targets Macs with at least
+48 GiB of unified memory, and 24 GiB of free disk until its model is installed.
+After that, and for a model without a known minimum, setup does not check free
+disk, and the plan says so. Setup installs the tested OptiQ runtime, pins
 `mlx-community/Qwen3.6-35B-A3B-OptiQ-4bit` to an exact revision, uses the
 model's `kv_config.json`, enables MTP, creates the `qwen36-optiq` service and
 route, starts it, and verifies a request.
@@ -346,6 +351,81 @@ mlxctl operation list        # physical install/update operation history
 Every command supports `--json`, `--json-lines`, and `--plain`. Mutations can
 use `--yes` only after mlxctl has resolved an exact plan. Run any command with
 `--help` for accepted values and discovery commands.
+
+### Guided setup that stopped
+
+Run the same `mlxctl setup` command again. Its plan shows the steps that are
+left, and it does not repeat a finished download. Every run starts the service
+if it is not running and sends a request through the Gateway before it reports
+that setup is complete.
+
+Earlier versions of mlxctl could not finish guided setup for a new user. They
+stopped with `The mutation plan changed or was not reviewed`, and every rerun
+stopped there too. If that happened to you, update mlxctl from your `systools`
+checkout and run setup again:
+
+```sh
+git pull
+uv tool install --reinstall ./tools/mlxctl
+mlxctl setup
+```
+
+Keep your configuration and state files: setup continues from them, and it
+restarts the Supervisor if it is running. Review the new plan before you confirm
+it. If you used options such as `--capacity` the first time, use them again.
+
+If setup stops and lists commands, run them in order, one at a time. For example,
+it lists `mlxctl model repair` when model files are missing, and
+`mlxctl supervisor stop` when nothing answers at the Gateway address. If it says
+that a Runtime Installation cannot be used, the next section explains the commands.
+
+### An OptiQ service that cannot start
+
+mlxctl versions before this fix installed OptiQ with a launcher that points at a
+folder that no longer exists, so reinstall any OptiQ runtime they installed.
+Adopted environments, `mlx_lm`, and `mlx_vlm` are not affected. The steps below
+keep your services, their settings, and your client configuration.
+
+First stop the Supervisor and update mlxctl from an updated checkout. A running
+Supervisor keeps using the old code, and `supervisor restart` does not replace it.
+`supervisor stop`, `runtime update`, and `runtime remove` ask you to confirm, so
+run the commands one at a time.
+
+```sh
+mlxctl supervisor stop
+git pull
+uv tool install --reinstall ./tools/mlxctl
+mlxctl runtime list
+```
+
+`runtime list` shows which OptiQ installations you have. `runtime update`
+installs the replacement if needed and moves every service to it.
+
+For the tested installation:
+
+```sh
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version 0.3.3
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+mlxctl runtime update optiq-0.3.3-custom
+mlxctl runtime remove optiq-0.3.3-custom
+```
+
+For a custom installation, replace `VERSION` with its version:
+
+```sh
+mlxctl runtime update optiq-VERSION-custom
+mlxctl runtime remove optiq-VERSION-custom
+mlxctl runtime update optiq-0.3.3-py313-macos-arm64 --channel custom --version VERSION
+mlxctl runtime remove optiq-0.3.3-py313-macos-arm64
+```
+
+If you have both, note which services use the custom one, then run only the
+first two custom steps, followed by all four tested steps. Every service ends on
+the tested runtime; move any that should use the custom one with `mlxctl runtime install optiq --version VERSION` and
+`mlxctl service edit NAME --runtime optiq-VERSION-custom`.
+
+Then run `mlxctl service start NAME`. If guided setup sent you here, run
+`mlxctl setup` again instead, with the options you used before.
 
 ## Understand the resource model
 

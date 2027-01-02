@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import plistlib
+import shutil
 import socket
 import stat
 import tempfile
@@ -11,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import httpx
@@ -32,7 +35,7 @@ from mlxctl.infrastructure.model_supply import (
     CacheInventory,
     ModelSupply,
 )
-from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.production import (
     _ActivatingOperationOwner,
     _GatewayMutationGuard,
@@ -53,7 +56,9 @@ from mlxctl.infrastructure.production_host import (
     coherent_client_context,
     configured_model_installations,
     default_sampling,
+    removal_inventory,
     resolve_uv,
+    tree_size,
 )
 from mlxctl.infrastructure.state_store import OperationalStateStore
 from mlxctl.infrastructure.supply_ports import ExactRevisionModelSecurity
@@ -822,7 +827,7 @@ class TestProductionComposition:
             return httpx.Response(
                 200,
                 request=httpx.Request("POST", url),
-                json={"choices": [{"message": {"content": "mlxctl ready"}}]},
+                json={"choices": [{"message": {"content": "Hello!"}}]},
             )
 
         monkeypatch.setattr("mlxctl.infrastructure.production_host.httpx.post", post)
@@ -836,7 +841,7 @@ class TestProductionComposition:
                 {
                     "endpoint": "http://127.0.0.1:8766/v1",
                     "model": "coding",
-                    "request": "Respond with exactly: mlxctl ready",
+                    "request": "Reply with a short greeting.",
                 },
             )
             client_request(
@@ -846,7 +851,7 @@ class TestProductionComposition:
                 credential=credential,
             )
 
-        assert result["text"] == "mlxctl ready"
+        assert result == {"ok": True, "text_in": "content"}
         assert [url for url, _ in calls] == [
             "http://127.0.0.1:8766/v1/chat/completions",
             "http://127.0.0.1:8766/v1/chat/completions",
@@ -926,6 +931,111 @@ class TestProductionComposition:
             assert installations["adopted"].snapshot_path == snapshot
             assert installations["adopted"].provenance.source == "external-adopted"
             assert installations["adopted"].installation_id == f"owner/model@{revision}"
+
+
+class TestGatewayVerification:
+    @staticmethod
+    def _verify(monkeypatch: pytest.MonkeyPatch, **reply) -> Mapping[str, object]:
+        monkeypatch.setattr(
+            "mlxctl.infrastructure.production_host.httpx.post",
+            lambda url, **_options: httpx.Response(
+                200, request=httpx.Request("POST", url), **reply
+            ),
+        )
+        return GatewayVerificationPort().execute(
+            "verify.request",
+            {
+                "endpoint": "http://127.0.0.1:8766/v1",
+                "model": "coding",
+                "request": "Hi",
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("message", "field"),
+        [
+            ({"content": "Hello!"}, "content"),
+            ({"content": "Hello!", "reasoning": "A greeting"}, "content"),
+            ({"content": "Hello!", "reasoning": ["A greeting"]}, "content"),
+            ({"reasoning": "The user wants"}, "reasoning"),
+            ({"content": None, "reasoning": "The user wants"}, "reasoning"),
+            ({"content": " ", "reasoning": "The user wants"}, "reasoning"),
+        ],
+    )
+    def test_accepts_any_generated_text(self, monkeypatch, message, field):
+        result = self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+        assert result == {"ok": True, "text_in": field}
+
+    @pytest.mark.parametrize(
+        "message",
+        [{}, {"content": ""}, {"content": None, "reasoning": " \n"}],
+    )
+    def test_refuses_a_reply_without_text(self, monkeypatch, message):
+        with pytest.raises(
+            RuntimeError, match=r"message\.content and message\.reasoning are both"
+        ):
+            self._verify(monkeypatch, json={"choices": [{"message": message}]})
+
+    @pytest.mark.parametrize(
+        ("reply", "missing"),
+        [
+            ({"text": "<html>"}, "it is not JSON"),
+            ({"json": ["Hello!"]}, "it has no choices"),
+            ({"json": {"error": "busy"}}, "it has no choices"),
+            ({"json": {"choices": []}}, "it has no choices"),
+            ({"json": {"choices": ["Hello!"]}}, "its first choice has no message"),
+            ({"json": {"choices": [{}]}}, "its first choice has no message"),
+            (
+                {"json": {"choices": [{"message": {"content": ["Hello!"]}}]}},
+                r"message\.content is not text",
+            ),
+            (
+                {"json": {"choices": [{"message": {"reasoning": ["Hello!"]}}]}},
+                r"message\.reasoning is not text",
+            ),
+        ],
+    )
+    def test_says_what_a_malformed_reply_lacks(self, monkeypatch, reply, missing):
+        with pytest.raises(
+            RuntimeError, match=f"invalid chat-completions response: {missing}"
+        ):
+            self._verify(monkeypatch, **reply)
+
+
+class TestTreeSize:
+    def test_counts_regular_files_and_not_what_links_point_at(self, tmp_path: Path):
+        root = tmp_path / "logs"
+        (root / "old").mkdir(parents=True)
+        (root / "supervisor.log").write_bytes(b"12345")
+        (root / "old/supervisor.log").write_bytes(b"123")
+        (tmp_path / "elsewhere").write_bytes(b"1234567")
+        (root / "link").symlink_to(tmp_path / "elsewhere")
+        (tmp_path / "linked").symlink_to(root)
+
+        assert tree_size(root) == 8
+        assert tree_size(root / "supervisor.log") == 5
+        assert tree_size(tmp_path / "linked") == 0
+        assert tree_size(tmp_path / "missing") == 0
+
+    def test_skips_files_and_folders_that_disappear_while_it_counts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        (tmp_path / "rotated").mkdir()
+        (tmp_path / "rotated/supervisor.log").write_bytes(b"123")
+        (tmp_path / "state.sqlite3-journal").write_bytes(b"1234567")
+        (tmp_path / "supervisor.log").write_bytes(b"12345")
+        walk = os.walk
+
+        def walk_while_files_disappear(root):
+            for entry in walk(root):
+                shutil.rmtree(tmp_path / "rotated")
+                (tmp_path / "state.sqlite3-journal").unlink()
+                yield entry
+
+        monkeypatch.setattr(os, "walk", walk_while_files_disappear)
+
+        assert tree_size(tmp_path) == 5
 
 
 class _FakeRouter(_Port):
@@ -1051,3 +1161,40 @@ class TestDaemonService:
         await asyncio.wait_for(service.serve(), timeout=1)
 
         assert sum(call[0] == "maintain" for call in routers[0].calls) >= 2
+
+
+def test_removal_lists_only_services_whose_latest_run_is_active(tmp_path) -> None:
+    paths = resolve_paths(home=tmp_path, environment={})
+    paths.prepare()
+    state = OperationalStateStore(paths.state_db)
+    runs = (
+        ("stopped-again", "1", "ready"),
+        ("stopped-again", "1", "stopped"),
+        ("restarted", "1", "ready"),
+        ("restarted", "1", "stopped"),
+        ("restarted", "2", "ready"),
+        ("half-stopped", "1", "stopping"),
+    )
+    for version, (service, run_id, run_state) in enumerate(runs):
+        state.put_snapshot(
+            {
+                "kind": "service_run",
+                "id": f"{service}/{run_id}",
+                "version": version,
+                "service": service,
+                "run_id": run_id,
+                "state": run_state,
+            }
+        )
+
+    inventory = removal_inventory(
+        paths,
+        cast(LaunchdAdapter, _Launchd(running=True)),
+        ConfigStore(paths.config_file, validate_config),
+        cast(
+            ModelSupply, SimpleNamespace(inventory=lambda: CacheInventory((), "", ()))
+        ),
+        tmp_path,
+    )
+
+    assert inventory.running_services == ("half-stopped", "restarted")

@@ -216,7 +216,7 @@ class ClientOperationPort:
             )
             self._record(
                 name,
-                _client_settings(name, parameters, configuration, stored),
+                client_settings(name, parameters, configuration, stored),
             )
             return {"preview": _plain(preview), "result": _plain(result)}
         if operation == "client.test":
@@ -242,7 +242,7 @@ class ClientOperationPort:
         )
 
 
-def _client_settings(
+def client_settings(
     name: str,
     parameters: Mapping[str, object],
     configuration: ClientConfiguration,

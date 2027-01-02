@@ -160,7 +160,28 @@ architecture-aware KV and runtime-state projections, requested context and
 concurrency, current machine memory, and a system reserve. The resulting fit is
 likely, borderline, no-fit, or unknown and includes its assumptions. The setup
 plan blocks a known no-fit selection and makes uncertain evidence visible before
-confirmation. Per-service admission is bounded and returns a stable retryable
+confirmation.
+
+The setup plan also holds every desired-state setting and trust grant that its
+due steps write, before and after. It shows none for finished steps. Setup runs
+its configuration steps through the same operations as the CLI, each confirmed
+with the fingerprint of the state under review. Before each step it compares
+desired state and trust grants with what the last step left, and it stops on
+any other change. It compares them once more before it reports that setup is
+complete.
+
+A step counts as finished only if its latest run finished with the inputs in the
+plan. Each run marks its step as due before it changes anything, and product
+removal does the same for the steps it undoes. Starting the service and sending
+the verification request never count as finished, so every setup does both. The
+request passes when the model generates any text, as an answer or as reasoning,
+because a thinking model can reach the token limit before it answers. Setup
+accepts only a run that has the service's current configuration. The Supervisor
+reports that, or why it cannot tell, when it is asked to start a service that
+already runs. Product removal itself plans from what is registered, running, and
+configured.
+
+Per-service admission is bounded and returns a stable retryable
 response at the concurrency limit.
 
 Critical memory pressure immediately blocks new starts and sheds new Gateway

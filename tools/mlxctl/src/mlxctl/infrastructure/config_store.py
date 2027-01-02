@@ -108,7 +108,7 @@ class ConfigStore(Generic[ValidatedConfig]):
     def diff(self, candidate: TOMLDocument) -> tuple[ConfigChange, ...]:
         """Compare a candidate with current desired state, ignoring TOML trivia."""
         current = self.load().document.unwrap()
-        return tuple(_semantic_diff(current, candidate.unwrap()))
+        return tuple(semantic_diff(current, candidate.unwrap()))
 
     def history(self) -> tuple[ConfigRevision, ...]:
         """Return committed revision entries in journal order."""
@@ -342,7 +342,7 @@ def _revision(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _semantic_diff(
+def semantic_diff(
     before: object, after: object, path: tuple[str | int, ...] = ()
 ) -> Iterator[ConfigChange]:
     if isinstance(before, Mapping) and isinstance(after, Mapping):
@@ -352,7 +352,7 @@ def _semantic_diff(
             elif key not in after:
                 yield ConfigChange((*path, str(key)), _plain(before[key]), None)
             else:
-                yield from _semantic_diff(before[key], after[key], (*path, str(key)))
+                yield from semantic_diff(before[key], after[key], (*path, str(key)))
         return
     if (
         isinstance(before, Sequence)
@@ -366,7 +366,7 @@ def _semantic_diff(
             elif index >= len(after):
                 yield ConfigChange((*path, index), _plain(before[index]), None)
             else:
-                yield from _semantic_diff(before[index], after[index], (*path, index))
+                yield from semantic_diff(before[index], after[index], (*path, index))
         return
     if before != after:
         yield ConfigChange(path, _plain(before), _plain(after))

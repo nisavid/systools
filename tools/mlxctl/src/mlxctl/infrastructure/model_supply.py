@@ -456,8 +456,12 @@ class HuggingFaceHubClient:
 
     def cache_inventory(self) -> CacheInventory:
         from huggingface_hub import scan_cache_dir
+        from huggingface_hub.errors import CacheNotFound
 
-        cache_info = scan_cache_dir()
+        try:
+            cache_info = scan_cache_dir()
+        except (CacheNotFound, FileNotFoundError):  # nothing was downloaded yet
+            return CacheInventory((), "local-observed", ())
         warnings = tuple(str(warning) for warning in cache_info.warnings)
         revisions = []
         for repo in cache_info.repos:

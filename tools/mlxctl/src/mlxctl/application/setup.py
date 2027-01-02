@@ -22,7 +22,26 @@ from urllib.parse import urlsplit
 from mlxctl.domain.resources import ActivationPolicy, ResourceName
 
 # Bump whenever setup must recycle mlxd to load a changed control/schema contract.
-SUPERVISOR_SETUP_PROTOCOL = 2
+SUPERVISOR_SETUP_PROTOCOL = 3
+
+# What these steps establish can end at any time without a record of it, so every
+# setup runs them. Starting a service that runs already changes nothing.
+_ALWAYS_RUN = frozenset({"service.start", "verify.request"})
+
+# The setup steps whose results each removal step undoes.
+_UNDONE_BY = {
+    "client.remove": ("client.configure",),
+    "supervisor.unregister": ("supervisor.activate",),
+    "state.remove": (
+        "gateway.configure",
+        "supervisor.activate",
+        "runtime.install",
+        "model.install",
+        "model.trust",
+        "service.configure",
+        "client.configure",
+    ),
+}
 
 
 class StepState(StrEnum):
@@ -248,6 +267,52 @@ class RecommendedProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class InstalledArtifacts:
+    """Which downloads of a selection desired state already registers."""
+
+    runtime: bool = False
+    model: bool = False
+
+
+InstalledProvider = Callable[[ExactSetupSelection], InstalledArtifacts]
+
+
+@dataclass(frozen=True, slots=True)
+class DiskRequirement:
+    """The free disk a selection needs; None when its model's need is unknown.
+
+    The minimum is for the model, so an installed model ends it.
+    """
+
+    minimum_bytes: int | None
+    installed: InstalledArtifacts = field(default_factory=InstalledArtifacts)
+
+    @property
+    def required_bytes(self) -> int | None:
+        """Return what must be free now, or None when that is not checked."""
+
+        if self.installed.model:
+            return 0 if self.installed.runtime else None
+        return self.minimum_bytes
+
+    @property
+    def description(self) -> str:
+        if self.installed.model and self.installed.runtime:
+            return "No more disk is needed: the runtime and model are installed."
+        if self.installed.model:
+            return (
+                "Not checked: the model is installed, and mlxctl does not know how "
+                "much disk the runtime needs."
+            )
+        if self.minimum_bytes is None:
+            return "Not checked: mlxctl does not know how much disk this model needs."
+        return f"At least {_gib(self.minimum_bytes)} of free disk is required."
+
+    def satisfied_by(self, free_bytes: int) -> bool:
+        return free_bytes >= (self.required_bytes or 0)
+
+
+@dataclass(frozen=True, slots=True)
 class SetupRequest:
     selection: ExactSetupSelection | None = None
     capacity_profile: str | None = None
@@ -280,6 +345,39 @@ class SetupEvidence:
     def complete(cls, step: PlanStep, detail: str = "") -> SetupEvidence:
         return cls(step.id, step.fingerprint, StepState.COMPLETE, detail)
 
+    @classmethod
+    def due(cls, step_id: str) -> SetupEvidence:
+        """Record that whatever a step did before no longer counts."""
+
+        return cls(step_id, "", StepState.READY)
+
+
+def counted_evidence(
+    evidence: Sequence[SetupEvidence], step_id: str, fingerprint: str
+) -> SetupEvidence | None:
+    """Return the saved evidence that completes a step, if there is any.
+
+    This is the only rule for it. A step replaces what its own earlier runs did,
+    so only its most recent record counts, and only if its inputs still match. An
+    older match would describe something that a later run has since replaced. A run
+    records that the step is due before it changes anything, so a run that fails
+    partway ends the older match too, and so does removing what the step did.
+    """
+
+    if step_id in _ALWAYS_RUN:
+        return None
+
+    latest = next(
+        (item for item in reversed(evidence) if item.step_id == step_id), None
+    )
+    if (
+        latest is None
+        or latest.state is not StepState.COMPLETE
+        or latest.fingerprint != fingerprint
+    ):
+        return None
+    return latest
+
 
 @dataclass(frozen=True, slots=True)
 class SetupPlan:
@@ -290,7 +388,10 @@ class SetupPlan:
     offline: bool
     editable: bool
     confirmation_required: bool
+    disk: DiskRequirement = DiskRequirement(None)
     capacity_profile: CapacityProfile | None = None
+    # What completed each step that the plan shows as complete, by step ID.
+    evidence: Mapping[str, SetupEvidence] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,11 +522,12 @@ class SetupPlanner:
         request: SetupRequest | None = None,
         *,
         evidence: Sequence[SetupEvidence] = (),
+        installed: InstalledProvider = lambda _selection: InstalledArtifacts(),
     ) -> SetupPlan:
         self._validate_machine(preflight)
         request = request or SetupRequest()
         if request.selection is None:
-            profile = self._recommend(preflight.memory_bytes, preflight.disk_free_bytes)
+            profile = self._recommend(preflight, installed)
             selection = profile.selection
         else:
             profile = None
@@ -433,12 +535,7 @@ class SetupPlanner:
         capacity_name = request.capacity_profile
         if capacity_name is None and request.selection is None:
             capacity_name = self._default_capacity_profile
-        capacity = self._capacity_profiles.get(capacity_name) if capacity_name else None
-        if capacity_name and capacity is None:
-            accepted = ", ".join(self._capacity_profiles) or "none"
-            raise ValueError(
-                f"unknown capacity profile {capacity_name!r}; accepted values: {accepted}"
-            )
+        capacity = self._capacity(capacity_name)
         if capacity is not None:
             selection = self._apply_capacity(selection, capacity)
         selection.validate_exact()
@@ -450,18 +547,23 @@ class SetupPlanner:
             if not request.confirmed:
                 raise ValueError("noninteractive setup must be explicitly confirmed")
 
-        evidence_by_step = {item.step_id: item for item in evidence}
-        specifications = self._setup_specs(preflight, selection)
+        artifacts = installed(selection)
+        disk = self._disk_requirement(selection, artifacts)
+        if not disk.satisfied_by(preflight.disk_free_bytes):
+            raise ValueError(
+                f"not enough free disk for this setup. {disk.description} "
+                f"{_gib(preflight.disk_free_bytes)} is free"
+            )
+
+        counted: dict[str, SetupEvidence] = {}
+        specifications = self._setup_specs(preflight, selection, disk, artifacts)
         steps: list[PlanStep] = []
         dependency_blocked = False
         for step_id, title, inputs, network_required in specifications:
             fingerprint = _fingerprint(step_id, inputs)
-            prior = evidence_by_step.get(step_id)
-            if (
-                prior is not None
-                and prior.state is StepState.COMPLETE
-                and prior.fingerprint == fingerprint
-            ):
+            prior = counted_evidence(evidence, step_id, fingerprint)
+            if prior is not None:
+                counted[step_id] = prior
                 state = StepState.COMPLETE
                 reason = "Matching completion evidence is present."
             elif dependency_blocked:
@@ -488,8 +590,36 @@ class SetupPlanner:
             offline=not preflight.online,
             editable=not request.noninteractive,
             confirmation_required=not request.confirmed,
+            disk=disk,
             capacity_profile=capacity,
+            evidence=counted,
         )
+
+    def defaults(
+        self, preflight: SetupPreflight, capacity_name: str | None
+    ) -> tuple[ExactSetupSelection, str | None]:
+        """Return the selection and capacity that a user's own choices start from.
+
+        Those choices may name another model, so the disk that the recommendation
+        needs cannot refuse them here; plan() checks the resulting selection.
+        """
+
+        self._validate_machine(preflight)
+        selection = self._recommend(preflight, None).selection
+        capacity = self._capacity(capacity_name or self._default_capacity_profile)
+        if capacity is None:
+            return selection, None
+        return self._apply_capacity(selection, capacity), capacity.name
+
+    def _capacity(self, name: str | None) -> CapacityProfile | None:
+        if not name:
+            return None
+        if name not in self._capacity_profiles:
+            accepted = ", ".join(self._capacity_profiles) or "none"
+            raise ValueError(
+                f"unknown capacity profile {name!r}; accepted values: {accepted}"
+            )
+        return self._capacity_profiles[name]
 
     def preview(self, plan: SetupPlan) -> SetupPreview:
         selection = plan.selection
@@ -563,43 +693,45 @@ class SetupPlanner:
         plan: SetupPlan,
         execute: StepExecutor,
         *,
-        evidence: Sequence[SetupEvidence] = (),
         record: EvidenceRecorder | None = None,
     ) -> PlanExecutionResult:
-        known = {(item.step_id, item.fingerprint): item for item in evidence}
-        ordered = list(evidence)
+        """Run every step that the plan does not show as complete, and no other."""
+
+        completed = dict(plan.evidence)
         for step in plan.steps:
-            prior = known.get((step.id, step.fingerprint))
-            if step.state is StepState.COMPLETE and prior is None:
-                prior = SetupEvidence.complete(step)
-                known[(step.id, step.fingerprint)] = prior
-                ordered.append(prior)
-            if prior is not None and prior.state is StepState.COMPLETE:
+            if step.state is StepState.COMPLETE:
                 continue
             if step.state is StepState.BLOCKED:
                 raise PlanExecutionError(step.id, step.reason)
+            recorded = None if step.id in _ALWAYS_RUN else record
             try:
-                completed = execute(step)
+                if recorded is not None:
+                    recorded(SetupEvidence.due(step.id))
+                result = execute(step)
             except Exception as error:
                 raise PlanExecutionError(step.id, str(error)) from error
             if (
-                completed.step_id != step.id
-                or completed.fingerprint != step.fingerprint
-                or completed.state is not StepState.COMPLETE
+                result.step_id != step.id
+                or result.fingerprint != step.fingerprint
+                or result.state is not StepState.COMPLETE
             ):
                 raise PlanExecutionError(
                     step.id, "executor returned invalid completion evidence"
                 )
-            known[(step.id, step.fingerprint)] = completed
-            ordered.append(completed)
-            if record is not None:
-                record(completed)
+            completed[step.id] = result
+            if recorded is not None:
+                recorded(result)
         return PlanExecutionResult(
-            tuple(ordered),
-            all(step.state is not StepState.BLOCKED for step in plan.steps),
+            tuple(completed[step.id] for step in plan.steps), complete=True
         )
 
     def plan_removal(self, inventory: RemovalInventory) -> RemovalPlan:
+        """Plan the removal of what the inventory says is there now.
+
+        What an earlier removal did says nothing about that: setup may have run
+        again since. A finished step drops out because its target is gone.
+        """
+
         specs: list[tuple[str, str, Mapping[str, object]]] = []
         if inventory.running_services:
             specs.extend(
@@ -654,9 +786,15 @@ class SetupPlanner:
         plan: RemovalPlan,
         execute: StepExecutor,
         *,
-        evidence: Sequence[SetupEvidence] = (),
-        record: EvidenceRecorder | None = None,
+        record: EvidenceRecorder,
     ) -> PlanExecutionResult:
+        """Run every removal step, and make the setup steps it undoes due again."""
+
+        def undo(step: PlanStep) -> SetupEvidence:
+            for undone in _UNDONE_BY.get(step.id, ()):
+                record(SetupEvidence.due(undone))
+            return execute(step)
+
         synthetic = SetupPlan(
             profile_name="removal",
             selection=self._profiles[0].selection,
@@ -666,14 +804,23 @@ class SetupPlanner:
             editable=False,
             confirmation_required=True,
         )
-        return self.apply(synthetic, execute, evidence=evidence, record=record)
+        return self.apply(synthetic, undo)
 
-    def _recommend(self, memory_bytes: int, disk_free_bytes: int) -> RecommendedProfile:
+    def _recommend(
+        self, preflight: SetupPreflight, installed: InstalledProvider | None
+    ) -> RecommendedProfile:
+        """Choose the largest profile that fits; without `installed`, by memory."""
+
         eligible = [
             profile
             for profile in self._profiles
-            if profile.minimum_memory_bytes <= memory_bytes
-            and profile.minimum_disk_bytes <= disk_free_bytes
+            if profile.minimum_memory_bytes <= preflight.memory_bytes
+            and (
+                installed is None
+                or self._disk_requirement(
+                    profile.selection, installed(profile.selection)
+                ).satisfied_by(preflight.disk_free_bytes)
+            )
         ]
         if not eligible:
             smallest = self._profiles[0]
@@ -686,6 +833,17 @@ class SetupPlanner:
             )
         return eligible[-1]
 
+    def _disk_requirement(
+        self, selection: ExactSetupSelection, installed: InstalledArtifacts
+    ) -> DiskRequirement:
+        known = [
+            profile.minimum_disk_bytes
+            for profile in self._profiles
+            if (profile.selection.model_repository, profile.selection.model_revision)
+            == (selection.model_repository, selection.model_revision)
+        ]
+        return DiskRequirement(max(known, default=None), installed)
+
     @staticmethod
     def _validate_machine(preflight: SetupPreflight) -> None:
         if preflight.platform != "darwin" or preflight.machine != "arm64":
@@ -695,7 +853,10 @@ class SetupPlanner:
 
     @staticmethod
     def _setup_specs(
-        preflight: SetupPreflight, selection: ExactSetupSelection
+        preflight: SetupPreflight,
+        selection: ExactSetupSelection,
+        disk: DiskRequirement,
+        installed: InstalledArtifacts,
     ) -> tuple[tuple[str, str, Mapping[str, object], bool], ...]:
         common = {
             "runtime": selection.runtime_name,
@@ -717,7 +878,13 @@ class SetupPlanner:
                     "platform": preflight.platform,
                     "machine": preflight.machine,
                     "memory_bytes": preflight.memory_bytes,
-                    "disk_free_bytes": preflight.disk_free_bytes,
+                    # Free disk changes from one moment to the next, so the plan
+                    # names what setup needs, not what was free at review.
+                    "minimum_disk_bytes": (
+                        "not checked"
+                        if disk.minimum_bytes is None
+                        else disk.minimum_bytes
+                    ),
                 },
                 False,
             ),
@@ -737,6 +904,8 @@ class SetupPlanner:
                 {
                     "reason": "install runtimes, models, and start the selected service",
                     "setup_protocol": SUPERVISOR_SETUP_PROTOCOL,
+                    # The Gateway takes its endpoint when the Supervisor starts.
+                    "endpoint": selection.gateway_endpoint,
                 },
                 False,
             ),
@@ -747,8 +916,11 @@ class SetupPlanner:
                     "name": selection.runtime_name,
                     "version": selection.runtime_version,
                     "lock_digest": selection.runtime_lock_digest,
+                    # What earlier versions recorded does not show that the
+                    # installation can start, so it is checked once more.
+                    "setup_protocol": SUPERVISOR_SETUP_PROTOCOL,
                 },
-                True,
+                not installed.runtime,
             ),
             (
                 "model.install",
@@ -757,9 +929,30 @@ class SetupPlanner:
                     "repository": selection.model_repository,
                     "revision": selection.model_revision,
                     "alias": selection.model_alias,
-                    "trust_grants": selection.trust_grants,
                 },
-                True,
+                not installed.model,
+            ),
+            *(
+                (
+                    (
+                        "model.trust",
+                        "Trust the Model Revision in this Runtime Installation",
+                        {
+                            "repository": selection.model_repository,
+                            "revision": selection.model_revision,
+                            "alias": selection.model_alias,
+                            # Trust is for one exact runtime: a new one is a new
+                            # step, which the user reviews again.
+                            "runtime": selection.runtime_name,
+                            "runtime_version": selection.runtime_version,
+                            "lock_digest": selection.runtime_lock_digest,
+                            "accepted_risks": selection.trust_grants,
+                        },
+                        False,
+                    ),
+                )
+                if selection.trust_grants
+                else ()
             ),
             ("service.configure", "Configure the Inference Service", common, False),
             (
@@ -772,6 +965,7 @@ class SetupPlanner:
                     "route": selection.service_route,
                     "endpoint": selection.gateway_endpoint,
                     "sampling_profiles": selection.sampling_profiles,
+                    "context_window": selection.context_window,
                 },
                 False,
             ),
@@ -782,11 +976,15 @@ class SetupPlanner:
                 {
                     "endpoint": selection.gateway_endpoint,
                     "model": selection.service_route,
-                    "request": "Respond with exactly: mlxctl ready",
+                    "request": "Reply with a short greeting.",
                 },
                 False,
             ),
         )
+
+
+def _gib(size: int) -> str:
+    return f"{size / 1024**3:.1f} GiB"
 
 
 def _fingerprint(step_id: str, inputs: Mapping[str, object]) -> str:

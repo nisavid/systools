@@ -10,18 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import fields, is_dataclass
-from enum import Enum
-from typing import TYPE_CHECKING, Protocol, cast, overload
-from urllib.parse import urlsplit
-
-if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol, cast
+from uuid import uuid4
 
 from mlxctl.application.dispatch import ApplicationError
 from mlxctl.application.setup import (
     ExactSetupSelection,
+    InstalledArtifacts,
     PlanExecutionError,
     PlanStep,
     RemovalInventory,
@@ -32,6 +29,12 @@ from mlxctl.application.setup import (
     SetupPreflight,
     SetupRequest,
     StepState,
+)
+from mlxctl.infrastructure.mutation_plan import plain as _plain
+from mlxctl.infrastructure.setup_desired_state import (
+    client_parameters,
+    gateway_parameters,
+    service_parameters,
 )
 
 
@@ -44,11 +47,11 @@ class OperationOwner(Protocol):
 
 
 class EvidenceStore(Protocol):
-    """Durable, content-free completion evidence for resumable plans."""
+    """Durable, content-free completion evidence for resumable setup."""
 
-    def load(self, scope: str) -> Sequence[SetupEvidence]: ...
+    def load(self) -> Sequence[SetupEvidence]: ...
 
-    def record(self, scope: str, evidence: SetupEvidence) -> object: ...
+    def record(self, evidence: SetupEvidence) -> object: ...
 
 
 class OperationalState(Protocol):
@@ -59,34 +62,83 @@ class OperationalState(Protocol):
     def snapshots(self, kind: str) -> Sequence[Mapping[str, object]]: ...
 
 
+_EVIDENCE_KIND = "setup_evidence"
+
+
 class OperationalSetupEvidenceStore:
     """Persist setup evidence as immutable operational-state snapshots."""
 
     def __init__(self, state: OperationalState) -> None:
         self._state = state
 
-    def load(self, scope: str) -> tuple[SetupEvidence, ...]:
+    def load(self) -> tuple[SetupEvidence, ...]:
         return tuple(
             SetupEvidence(
                 step_id=str(item["id"]),
-                fingerprint=str(item["version"]),
+                # Older versions kept only one record for each fingerprint.
+                fingerprint=str(item.get("fingerprint", item["version"])),
                 state=StepState(str(item["state"])),
                 detail=str(item.get("detail", "")),
             )
-            for item in self._state.snapshots(_evidence_kind(scope))
+            for item in self._state.snapshots(_EVIDENCE_KIND)
         )
 
-    def record(self, scope: str, evidence: SetupEvidence) -> Mapping[str, object]:
+    def record(self, evidence: SetupEvidence) -> Mapping[str, object]:
+        # Snapshots are immutable, and the order they were added in says which is
+        # the latest, so a step that runs again needs a version of its own.
         return self._state.put_snapshot(
             {
-                "kind": _evidence_kind(scope),
+                "kind": _EVIDENCE_KIND,
                 "id": evidence.step_id,
-                "version": evidence.fingerprint,
+                "version": f"{evidence.fingerprint}#{uuid4().hex}",
+                "fingerprint": evidence.fingerprint,
                 "state": evidence.state.value,
                 "detail": evidence.detail,
             }
         )
 
+
+class StateReview(Protocol):
+    """The reviewed desired-state changes of one setup plan."""
+
+    @property
+    def accepted_risks(self) -> tuple[str, ...]: ...
+
+    @property
+    def identity(self) -> Mapping[str, object]: ...
+
+    @property
+    def changes(self) -> Sequence[object]: ...
+
+    @property
+    def runtime_id(self) -> str: ...
+
+    def guard(self, *, finished: bool = False) -> None: ...
+
+    def require_gateway(self) -> None: ...
+
+    def confirm(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def written(
+        self, step_id: str, result: Mapping[str, object], client: str = ""
+    ) -> None: ...
+
+
+class DesiredState(Protocol):
+    """What setup knows about desired state before it changes anything."""
+
+    def installed(self, selection: ExactSetupSelection) -> InstalledArtifacts: ...
+
+    def review(
+        self, plan: SetupPlan, material: Mapping[str, object]
+    ) -> StateReview: ...
+
+
+# Longer than the Supervisor lets a run take to become ready.
+_START_CHECKS = 120
+_START_CHECK_SECONDS = 0.5
 
 PreflightProvider = Callable[[bool], SetupPreflight]
 RemovalInventoryProvider = Callable[[], RemovalInventory]
@@ -108,6 +160,8 @@ class SetupOperationPort:
         verifier: OperationOwner,
         evidence: EvidenceStore,
         removal_inventory: RemovalInventoryProvider,
+        desired_state: DesiredState,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._planner = planner
         self._preflight = preflight
@@ -119,10 +173,13 @@ class SetupOperationPort:
         self._verifier = verifier
         self._evidence = evidence
         self._removal_inventory = removal_inventory
+        self._desired_state = desired_state
+        self._sleep = sleep
 
     def preview(self, parameters: Mapping[str, object]) -> Mapping[str, object]:
         plan = self._setup_plan(parameters)
-        return self._setup_preview(plan)
+        material = _restore_material(plan.evidence.values())
+        return self._setup_preview(plan, self._desired_state.review(plan, material))
 
     def execute(
         self, operation: str, parameters: Mapping[str, object]
@@ -132,7 +189,9 @@ class SetupOperationPort:
                 "operation_unavailable", f"{operation} is not a setup operation"
             )
         plan = self._setup_plan(parameters)
-        preview = self._setup_preview(plan)
+        material = _restore_material(plan.evidence.values())
+        review = self._desired_state.review(plan, material)
+        preview = self._setup_preview(plan, review)
         if parameters.get("confirmed") is not True or not parameters.get(
             "plan_fingerprint"
         ):
@@ -149,35 +208,31 @@ class SetupOperationPort:
                 next_actions=("connect this Mac and retry", "mlxctl setup --help"),
             )
 
-        prior = tuple(self._evidence.load("setup"))
-        material = _restore_material(prior)
         results: dict[str, object] = {}
 
         def execute_step(step: PlanStep) -> SetupEvidence:
-            result = self._execute_setup_step(plan, step, material)
+            review.guard()
+            if step.id == "client.configure":
+                result = self._configure_clients(plan.selection, review)
+            else:
+                result = self._execute_setup_step(plan, step, material, review)
+                review.written(step.id, result)
             results[step.id] = result
             material[step.id] = result
             return SetupEvidence.complete(
                 step,
-                _json({"result": _content_free_result(step.id, result)}),
+                _json({"result": result}),
             )
 
         try:
             execution = self._planner.apply(
                 plan,
                 execute_step,
-                evidence=prior,
-                record=lambda item: self._evidence.record("setup", item),
+                record=self._evidence.record,
             )
+            review.guard(finished=True)
         except PlanExecutionError as error:
-            raise ApplicationError(
-                "setup_interrupted",
-                str(error),
-                next_actions=(
-                    "rerun the same exact setup plan to resume",
-                    "mlxctl operation list",
-                ),
-            ) from error
+            raise _setup_failure(error, plan.selection, review.runtime_id) from error
         return {
             **preview,
             "state": "complete",
@@ -199,7 +254,6 @@ class SetupOperationPort:
         ):
             return preview
         self._assert_plan_identity(parameters, preview)
-        prior = tuple(self._evidence.load("removal"))
         results: dict[str, object] = {}
 
         def execute_step(step: PlanStep) -> SetupEvidence:
@@ -209,16 +263,13 @@ class SetupOperationPort:
 
         try:
             execution = self._planner.apply_removal(
-                plan,
-                execute_step,
-                evidence=prior,
-                record=self._record_removal_evidence,
+                plan, execute_step, record=self._evidence.record
             )
         except PlanExecutionError as error:
             raise ApplicationError(
                 "removal_interrupted",
                 str(error),
-                next_actions=("review the removal plan and resume",),
+                next_actions=("mlxctl remove",),
             ) from error
         return {
             **preview,
@@ -237,7 +288,7 @@ class SetupOperationPort:
         offline = bool(parameters.get("offline", False))
         try:
             facts = self._preflight(offline)
-            prior = tuple(self._evidence.load("setup"))
+            prior = tuple(self._evidence.load())
             capacity = parameters.get("capacity")
             capacity_name = str(capacity) if capacity is not None else None
             if profile == "expert":
@@ -248,28 +299,26 @@ class SetupOperationPort:
                         + ", ".join(missing)
                     )
                 selection = _selection(parameters, self._planner.expert_template)
-                explicit_selection = True
+            elif _has_selection(parameters):
+                defaults, capacity_name = self._planner.defaults(facts, capacity_name)
+                selection = _selection(parameters, defaults)
             else:
-                baseline = self._planner.plan(
-                    facts,
-                    SetupRequest(capacity_profile=capacity_name),
-                    evidence=prior,
-                )
-                if capacity_name is None and baseline.capacity_profile is not None:
-                    capacity_name = baseline.capacity_profile.name
-                selection = _selection(parameters, baseline.selection)
-                explicit_selection = _has_selection(parameters)
+                selection = None
             request = SetupRequest(
-                selection=selection if explicit_selection else None,
+                selection=selection,
                 capacity_profile=capacity_name,
                 noninteractive=bool(parameters.get("noninteractive", False)),
                 confirmed=parameters.get("confirmed") is True,
             )
-            return self._planner.plan(facts, request, evidence=prior)
+            return self._planner.plan(
+                facts, request, evidence=prior, installed=self._desired_state.installed
+            )
         except ValueError as error:
             raise ApplicationError("invalid_setup", str(error)) from error
 
-    def _setup_preview(self, plan: SetupPlan) -> Mapping[str, object]:
+    def _setup_preview(
+        self, plan: SetupPlan, review: StateReview
+    ) -> Mapping[str, object]:
         preview = self._planner.preview(plan)
         identity = _plan_identity(
             plan.steps,
@@ -277,6 +326,7 @@ class SetupOperationPort:
                 "profile": plan.profile_name,
                 "selection": _selection_value(plan.selection),
                 "offline": plan.offline,
+                "desired_state": {**review.identity, "changes": review.changes},
             },
         )
         return {
@@ -319,7 +369,15 @@ class SetupOperationPort:
                 "context_window": preview.context_window,
             },
             "preflight": _plain(plan.preflight),
+            "disk": {
+                "required_bytes": plan.disk.required_bytes,
+                "description": plan.disk.description,
+            },
             "steps": [_plain(step) for step in preview.steps],
+            "desired_state": {
+                "config_revision": review.identity["config_revision"],
+                "changes": _plain(review.changes),
+            },
             "offline_note": preview.offline_note,
         }
 
@@ -328,6 +386,7 @@ class SetupOperationPort:
         plan: SetupPlan,
         step: PlanStep,
         material: Mapping[str, object],
+        review: StateReview,
     ) -> Mapping[str, object]:
         selection = plan.selection
         if step.id == "preflight":
@@ -344,6 +403,7 @@ class SetupOperationPort:
                     "expected_lock_digest": selection.runtime_lock_digest.removeprefix(
                         "sha256:"
                     ),
+                    "accept_existing": True,
                     "confirmed": True,
                 },
             )
@@ -361,87 +421,121 @@ class SetupOperationPort:
                 },
             )
             _validate_model_result(selection, result)
-            if selection.trust_grants:
-                runtime = _material_result(material, "runtime.install")
-                self._config.execute(
-                    "model.trust",
-                    {
-                        "resource": str(result["installation_id"]),
-                        "runtime": str(runtime["installation_id"]),
-                        "revision": selection.model_revision,
-                        "accepted_risks": selection.trust_grants,
-                        "confirmed": True,
-                    },
-                )
             return result
+        if step.id == "model.trust":
+            model = _material_result(material, "model.install")
+            runtime = _material_result(material, "runtime.install")
+            return self._configure(
+                review,
+                "model.trust",
+                {
+                    "resource": str(model["installation_id"]),
+                    "runtime": str(runtime["installation_id"]),
+                    "revision": selection.model_revision,
+                    "accepted_risks": review.accepted_risks,
+                },
+            )
         if step.id == "service.configure":
             runtime = _material_result(material, "runtime.install")
             _material_result(material, "model.install")
-            return self._config.execute(
+            return self._configure(
+                review,
                 "service.create",
-                {
-                    "service": selection.service_name,
-                    "resource": selection.service_name,
-                    "model_alias": selection.model_alias,
-                    "runtime": str(runtime["installation_id"]),
-                    "route": selection.service_route,
-                    "activation": selection.activation,
-                    "pinned": selection.pinned,
-                    "options": _plain(selection.service_options),
-                    "confirmed": True,
-                },
+                service_parameters(selection, str(runtime["installation_id"])),
             )
         if step.id == "gateway.configure":
-            endpoint = urlsplit(selection.gateway_endpoint)
-            return self._config.execute(
-                "gateway.configure",
-                {
-                    "host": str(endpoint.hostname),
-                    "port": endpoint.port or 0,
-                    "confirmed": True,
-                },
+            return self._configure(
+                review, "gateway.configure", gateway_parameters(selection)
             )
-        if step.id == "client.configure":
-            configured = {}
-            for client in selection.clients:
-                options = _plain(selection.client_options.get(client, {}))
-                assert isinstance(options, Mapping)
-                configured[client] = self._clients.execute(
-                    "client.configure",
-                    {
-                        "client": client,
-                        # Desired state refers to the internal service identity;
-                        # the client owner resolves its public Gateway route.
-                        "service": selection.service_name,
-                        "endpoint": selection.gateway_endpoint,
-                        "sampling_profiles": selection.sampling_profiles,
-                        "context_window": selection.context_window,
-                        **options,
-                        "confirmed": True,
-                    },
-                )
-            return configured
         if step.id == "service.start":
-            return self._supervisor.execute(
-                "service.start", {"resource": selection.service_name}
-            )
+            return self._start_service(selection.service_name)
         if step.id == "verify.request":
+            review.require_gateway()
             result = self._verifier.execute("verify.request", step.inputs)
-            if result.get("ok") is not True or result.get("text") != "mlxctl ready":
+            if result.get("ok") is not True or not result.get("text_in"):
                 raise RuntimeError(
-                    "the first Gateway request did not return the exact readiness response"
+                    "the first Gateway request returned no generated text"
                 )
             return result
         raise RuntimeError(f"unsupported setup step: {step.id}")
 
+    def _start_service(self, service: str) -> Mapping[str, object]:
+        # The Supervisor itself replaces a run whose configuration changed, so this
+        # can find the earlier run, or a replacement that is still starting. It
+        # fails a replacement that takes too long.
+        for _ in range(_START_CHECKS):
+            result = self._supervisor.execute("service.start", {"resource": service})
+            run = result.get("run")
+            state = run.get("state") if isinstance(run, Mapping) else None
+            matches = result.get("matches_configuration")
+            problem = result.get("launch_problem")
+            if isinstance(problem, Mapping):
+                unusable = problem.get("unusable")
+                raise ApplicationError(
+                    f"{unusable}_unusable" if unusable else "launch_unavailable",
+                    f"Inference Service {service!r} "
+                    + (
+                        "cannot be started"
+                        if state == "rejected"
+                        else "runs, but it could not be started again"
+                    )
+                    + f": {problem.get('reason')}",
+                )
+            if state == "ready" and matches is True:
+                return result
+            if state not in {"ready", "starting"} or matches is None:
+                break
+            self._sleep(_START_CHECK_SECONDS)
+        if state == "ready":
+            raise RuntimeError(
+                f"Inference Service {service!r} still runs with an earlier "
+                "configuration, which the Supervisor replaces only while it has no "
+                "active requests"
+                if matches is False
+                else f"Inference Service {service!r} was already running when the "
+                "Supervisor started, so which configuration it runs with is unknown; "
+                f"run `mlxctl service restart {service}` first"
+            )
+        error = run.get("error") if isinstance(run, Mapping) else None
+        raise RuntimeError(
+            f"Inference Service {service!r} did not start; its run is "
+            f"{state or 'unknown'}" + (f": {error}" if error else "")
+        )
+
+    def _configure_clients(
+        self, selection: ExactSetupSelection, review: StateReview
+    ) -> Mapping[str, object]:
+        configured = {}
+        for client in selection.clients:
+            review.guard()
+            result = self._clients.execute(
+                "client.configure",
+                {**client_parameters(selection, client), "confirmed": True},
+            )
+            review.written("client.configure", result, client)
+            configured[client] = _client_result(result)
+        return configured
+
+    def _configure(
+        self, review: StateReview, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        try:
+            return self._config.execute(
+                operation, review.confirm(operation, parameters)
+            )
+        except ApplicationError as error:
+            if error.code == "stale_plan":
+                review.guard()  # says what changed since the review
+            raise
+
     def _removal_preview(self, plan: RemovalPlan) -> Mapping[str, object]:
+        # Logs and the shared model cache can grow between the preview and the
+        # confirmation, so the size estimates are shown but not identified.
         identity = _plan_identity(
             plan.steps,
             {
                 "references": plan.references,
-                "freed_bytes_estimate": plan.freed_bytes_estimate,
                 "retained_paths": plan.retained_paths,
-                "retained_bytes_estimate": plan.retained_bytes_estimate,
                 "retained_settings": plan.retained_settings,
             },
         )
@@ -482,12 +576,6 @@ class SetupOperationPort:
                 "state.remove", {"paths": paths, "confirmed": True}
             )
         raise RuntimeError(f"unsupported removal step: {step.id}")
-
-    def _record_removal_evidence(self, evidence: SetupEvidence) -> None:
-        # The last step removes the product-owned operational database itself.
-        # Reopening it merely to record its own deletion would recreate state.
-        if evidence.step_id != "state.remove":
-            self._evidence.record("removal", evidence)
 
     @staticmethod
     def _assert_plan_identity(
@@ -690,6 +778,79 @@ def _validate_model_result(
         raise RuntimeError("Model Installation did not match the exact Model Revision")
 
 
+def _client_result(result: Mapping[str, object]) -> Mapping[str, object]:
+    """Keep which settings changed, not what the client's own files contain."""
+
+    applied = result.get("result")
+    if not isinstance(applied, Mapping):
+        return {}
+    return {
+        "changed": applied.get("changed"),
+        "changes": [change["path"] for change in applied.get("changes", ())],
+    }
+
+
+def _setup_failure(
+    error: PlanExecutionError, selection: ExactSetupSelection, runtime_id: str
+) -> ApplicationError:
+    cause = error.__cause__
+    code = cause.code if isinstance(cause, ApplicationError) else ""
+    if isinstance(cause, ApplicationError) and code in {
+        "plan_changed",
+        "gateway_differs",
+    }:
+        return cause
+    if code == "runtime_unusable":
+        version = selection.runtime_version
+        custom = f"{selection.runtime_name}-{version}-custom"
+        return ApplicationError(
+            code,
+            f"{cause}. Replace the Runtime Installation with the commands below, one "
+            'at a time, and then run setup again. "An OptiQ service that cannot '
+            'start" in the mlxctl README explains them.',
+            next_actions=(
+                "mlxctl supervisor stop",
+                f"mlxctl runtime update {runtime_id} --channel custom --version {version}",
+                f"mlxctl runtime remove {runtime_id}",
+                f"mlxctl runtime update {custom}",
+                f"mlxctl runtime remove {custom}",
+                "mlxctl setup",
+            ),
+        )
+    if code == "model_unusable":
+        return ApplicationError(
+            code,
+            f"{cause}. Repair the Model Installation with the first command below, "
+            "and then run the same setup command again.",
+            next_actions=(
+                f"mlxctl model repair {selection.model_alias}",
+                "mlxctl setup",
+            ),
+        )
+    if code == "gateway_unreachable":
+        return ApplicationError(
+            code,
+            f"Setup stopped at {error}. The Supervisor may still run with another "
+            "Gateway address. Stop it with `mlxctl supervisor stop`, and then run the "
+            "same setup command again, which starts it.",
+            next_actions=("mlxctl supervisor stop", "mlxctl setup"),
+        )
+    return ApplicationError(
+        "setup_interrupted",
+        f"Setup stopped at {error}. The steps that finished are kept. Run the same "
+        "setup command again: its plan shows what is left.",
+        next_actions=(
+            "mlxctl setup",
+            *(
+                (f"mlxctl service logs {selection.service_name}",)
+                if error.step_id == "service.start"
+                else ()
+            ),
+            "mlxctl operation list",
+        ),
+    )
+
+
 def _material_result(
     material: Mapping[str, object], step_id: str
 ) -> Mapping[str, object]:
@@ -702,7 +863,7 @@ def _material_result(
     return result
 
 
-def _restore_material(evidence: Sequence[SetupEvidence]) -> dict[str, object]:
+def _restore_material(evidence: Iterable[SetupEvidence]) -> dict[str, object]:
     restored: dict[str, object] = {}
     for item in evidence:
         if item.state is not StepState.COMPLETE or not item.detail:
@@ -716,21 +877,12 @@ def _restore_material(evidence: Sequence[SetupEvidence]) -> dict[str, object]:
     return restored
 
 
-def _content_free_result(
-    step_id: str, result: Mapping[str, object]
-) -> Mapping[str, object]:
-    if step_id != "verify.request":
-        return result
-    text = str(result.get("text", ""))
-    return {
-        "ok": result.get("ok") is True,
-        "response_sha256": hashlib.sha256(text.encode()).hexdigest(),
-    }
-
-
 def _plan_identity(steps: Sequence[PlanStep], extra: Mapping[str, object]) -> str:
     payload = {
-        "steps": [{"id": step.id, "fingerprint": step.fingerprint} for step in steps],
+        "steps": [
+            {"id": step.id, "fingerprint": step.fingerprint, "state": step.state}
+            for step in steps
+        ],
         **dict(extra),
     }
     return hashlib.sha256(_json(payload).encode()).hexdigest()
@@ -758,12 +910,6 @@ def _selection_value(selection: ExactSetupSelection) -> Mapping[str, object]:
     }
 
 
-def _evidence_kind(scope: str) -> str:
-    if scope not in {"setup", "removal"}:
-        raise ValueError(f"unknown setup evidence scope: {scope}")
-    return f"{scope}_evidence"
-
-
 def _strings(value: object) -> tuple[str, ...]:
     if isinstance(value, str):
         return tuple(item.strip() for item in value.split(",") if item.strip())
@@ -781,28 +927,6 @@ def _optional_int(value: object) -> int | None:
         raise ApplicationError(
             "invalid_parameter", "context_window must be a positive integer"
         )
-    return value
-
-
-@overload
-def _plain(value: DataclassInstance | Mapping[str, object]) -> dict[str, object]: ...
-
-
-@overload
-def _plain(value: object) -> object: ...
-
-
-def _plain(value: object) -> object:
-    if is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: _plain(getattr(value, field.name)) for field in fields(value)
-        }
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list, set, frozenset)):
-        return [_plain(item) for item in value]
-    if isinstance(value, Enum):
-        return value.value
     return value
 
 
