@@ -35,13 +35,13 @@ def cli_main() -> None:
         try:
             resolve_paths(home=Path.home().resolve()).require_removable()
         except ApplicationError as error:
-            build_cli(
-                _RefusingDispatcher(error),
-                build_operation_catalogue(),
-                tui_launcher=lambda: 0,
-            )()
+            _refuse(error)
             return
-    production = compose_local()
+    try:
+        production = compose_local()
+    except ApplicationError as error:
+        _refuse(error)
+        return
     application = production.application
 
     def run_tui() -> int:
@@ -56,6 +56,20 @@ def cli_main() -> None:
         application.dispatcher,
         application.catalogue,
         tui_launcher=run_tui,
+    )()
+
+
+def _refuse(error: ApplicationError) -> None:
+    """Report an error from before any command could run, as the command would."""
+
+    def refuse_tui() -> int:
+        print(f"Error: {error.message}", file=sys.stderr)
+        raise SystemExit(1)
+
+    build_cli(
+        _RefusingDispatcher(error),
+        build_operation_catalogue(),
+        tui_launcher=refuse_tui,
     )()
 
 

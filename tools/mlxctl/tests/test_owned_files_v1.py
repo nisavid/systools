@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +267,19 @@ def test_a_database_with_other_tables_stays_with_its_side_files(
         connection.close()
     remove(files)
     assert [path.name for path in paths.state_dir.iterdir()] == ["state.sqlite3"]
+
+
+def test_a_database_with_the_same_table_names_stays(paths: MlxctlPaths) -> None:
+    fill(paths)
+    paths.state_db.unlink()
+    with closing(sqlite3.connect(paths.state_db)) as connection, connection:
+        for name in ("operations", "events", "snapshots", "metrics"):
+            connection.execute(f"CREATE TABLE {name} (mine)")
+
+    remove(files := owned(paths))
+
+    assert "tables that mlxctl did not make" in stays(files)[str(paths.state_dir)][0]
+    assert paths.state_db.exists()
 
 
 def test_a_token_in_another_format_stays_and_is_not_shown(paths: MlxctlPaths) -> None:

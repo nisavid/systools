@@ -14,11 +14,13 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -101,7 +103,7 @@ class WrittenPaths:
             created = arguments[0]
         elif event in {"os.rename", "os.link", "socket.bind"}:
             created = arguments[1]
-        if isinstance(created, str | bytes | os.PathLike):
+        if created != ":memory:" and isinstance(created, str | bytes | os.PathLike):
             self.active.add(os.fsdecode(created))
 
 
@@ -1856,3 +1858,24 @@ def test_removal_lists_in_the_terminal_what_goes_and_what_stays(mac: Mac) -> Non
     assert f"  {mac.paths.log_dir}: 3 items\n" in result[result.index("\nStays:\n") :]
     assert all(path.read_text() == "mine" for path in mine)
     assert "Stays:" not in mac.type("status")
+
+
+def test_removal_refuses_a_database_of_another_program(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    mac.stop_daemon()
+    own = mac.paths.state_db.rename(mac.home / "own.sqlite3")
+    with closing(sqlite3.connect(mac.paths.state_db)) as connection, connection:
+        for name in ("operations", "events", "snapshots", "metrics"):
+            connection.execute(f"CREATE TABLE {name} (mine)")
+    before = mac.paths.state_db.read_bytes()
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(removal)):
+        with pytest.raises(ApplicationError) as raised:
+            remove()
+        assert raised.value.code == "foreign_database"
+
+    assert mac.paths.state_db.read_bytes() == before
+    assert mac.paths.config_file.exists()
+    assert mac.paths.runtime_dir.exists()
+    own.rename(mac.paths.state_db)

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from mlxctl import entrypoints
+from mlxctl.application.dispatch import ApplicationError
 
 FOLDER_VARIABLES = (
     "MLXCTL_CONFIG_DIR",
@@ -102,6 +103,26 @@ def test_other_commands_do_not_check_the_folders(
 
     with pytest.raises(Composed):
         entrypoints.cli_main()
+
+
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("arguments", [["remove"], ["status"], []])
+def test_a_refusal_to_open_the_folders_is_reported_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+) -> None:
+    def refuse():
+        raise ApplicationError("foreign_database", "not mlxctl's database")
+
+    monkeypatch.setattr(entrypoints, "compose_local", refuse)
+    monkeypatch.setattr("sys.argv", ["mlxctl", *arguments])
+
+    with pytest.raises(SystemExit) as exited:
+        entrypoints.cli_main()
+
+    assert exited.value.code == 1
+    assert "not mlxctl's database" in capsys.readouterr().err
 
 
 class TestEntrypoint:

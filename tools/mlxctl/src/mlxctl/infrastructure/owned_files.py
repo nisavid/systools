@@ -33,7 +33,7 @@ from mlxctl.infrastructure.client_integrations import (
 from mlxctl.infrastructure.host_integration import private_socket_ready
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
 from mlxctl.infrastructure.runtime_supply import SAFE_COMPONENT
-from mlxctl.infrastructure.state_store import unknown_tables
+from mlxctl.infrastructure.state_store import owns_database
 from mlxctl.infrastructure.supply_ports import validate_managed_installation
 from mlxctl.infrastructure.system_adapters import RETAINED_LOG_FILES
 
@@ -159,12 +159,12 @@ def _database_problem(path: Path) -> str | None:
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             return "Its database is not a regular file."
-        unknown = unknown_tables(path)
+        own = owns_database(path)
     except FileNotFoundError:
         return "Its database is missing."
     except Exception:  # noqa: BLE001 - whatever it is, it is not known to be ours
         return "mlxctl cannot read it as its database."
-    return "The database has tables that mlxctl did not make." if unknown else None
+    return None if own else "The database has tables that mlxctl did not make."
 
 
 def _token_problem(path: Path) -> str | None:

@@ -1,14 +1,18 @@
+import sqlite3
 import stat
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from mlxctl.application.dispatch import ApplicationError
 from mlxctl.infrastructure.state_store import (
     OperationalStateStore,
     SensitiveContentError,
+    owns_database,
 )
 
 
@@ -159,3 +163,57 @@ class TestOperationalStateStore:
                 store.put_snapshot(
                     {"kind": "service", "id": "chat", "state": "failed", "version": 1}
                 )
+
+
+FOREIGN = {
+    "same names": ("operations", "events", "snapshots", "metrics"),
+    "some of the names": ("events",),
+    "other names": ("bookmarks",),
+}
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize("names", FOREIGN.values(), ids=FOREIGN)
+def test_a_database_of_another_program_is_refused_unchanged(
+    tmp_path: Path, names: tuple[str, ...], version: int
+) -> None:
+    path = tmp_path / "state.sqlite3"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        for name in names:
+            connection.execute(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY, x)")
+        connection.execute(f"PRAGMA user_version = {version}")
+    before = path.read_bytes()
+
+    with pytest.raises(ApplicationError) as raised:
+        OperationalStateStore(path)
+
+    assert raised.value.code == "foreign_database"
+    assert str(path) in raised.value.message
+    assert "MLXCTL_STATE_DIR" in raised.value.message
+    assert path.read_bytes() == before
+    assert not owns_database(path)
+
+
+def test_a_file_that_is_no_database_is_refused_unchanged(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    path.write_text("my notes, which are long enough to not be a header " * 20)
+    before = path.read_bytes()
+
+    with pytest.raises(ApplicationError, match="cannot read"):
+        OperationalStateStore(path)
+
+    assert path.read_bytes() == before
+
+
+def test_a_database_with_an_added_table_works_but_is_not_only_ours(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "state.sqlite3"
+    OperationalStateStore(path)
+    assert owns_database(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE mine (x)")
+
+    OperationalStateStore(path).put_snapshot({"kind": "a", "id": "b", "version": 1})
+
+    assert not owns_database(path)

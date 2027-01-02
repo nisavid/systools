@@ -10,11 +10,42 @@ import stat
 import threading
 from collections.abc import Generator, Mapping
 from contextlib import closing, contextmanager
+from functools import cache
 from pathlib import Path
+
+from mlxctl.application.dispatch import ApplicationError
 
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_VERSION = 1
-_TABLES = frozenset({"operations", "events", "snapshots", "metrics"})
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS operations (
+    operation_id TEXT PRIMARY KEY,
+    dto_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL REFERENCES operations(operation_id),
+    kind TEXT NOT NULL,
+    dto_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_by_operation
+    ON events(operation_id, sequence);
+CREATE TABLE IF NOT EXISTS snapshots (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    dto_json TEXT NOT NULL,
+    UNIQUE(kind, resource_id, version)
+);
+CREATE TABLE IF NOT EXISTS metrics (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    dto_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS metrics_by_kind
+    ON metrics(kind, sequence);
+"""
 _SENSITIVE_KEYS = frozenset(
     {
         "messages",
@@ -59,44 +90,15 @@ class OperationalStateStore:
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
         self._prepare_path()
+        self._validate_database_files()
+        _require_own_tables(self._path)
         with _SCHEMA_LOCK, self._connection() as connection:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, _SCHEMA_VERSION):
                 raise RuntimeError(f"unsupported operational schema version {version}")
             if version == 0:
                 connection.executescript(
-                    """
-                    BEGIN IMMEDIATE;
-                    CREATE TABLE IF NOT EXISTS operations (
-                        operation_id TEXT PRIMARY KEY,
-                        dto_json TEXT NOT NULL
-                    );
-                    CREATE TABLE IF NOT EXISTS events (
-                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                        operation_id TEXT NOT NULL REFERENCES operations(operation_id),
-                        kind TEXT NOT NULL,
-                        dto_json TEXT NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS events_by_operation
-                        ON events(operation_id, sequence);
-                    CREATE TABLE IF NOT EXISTS snapshots (
-                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                        kind TEXT NOT NULL,
-                        resource_id TEXT NOT NULL,
-                        version TEXT NOT NULL,
-                        dto_json TEXT NOT NULL,
-                        UNIQUE(kind, resource_id, version)
-                    );
-                    CREATE TABLE IF NOT EXISTS metrics (
-                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                        kind TEXT NOT NULL,
-                        dto_json TEXT NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS metrics_by_kind
-                        ON metrics(kind, sequence);
-                    PRAGMA user_version = 1;
-                    COMMIT;
-                    """
+                    f"BEGIN IMMEDIATE; {_SCHEMA} PRAGMA user_version = 1; COMMIT;"
                 )
         self._secure_files()
 
@@ -341,22 +343,67 @@ class OperationalStateStore:
                 os.close(descriptor)
 
 
-def unknown_tables(path: Path) -> tuple[str, ...]:
-    """Name what an existing database holds besides mlxctl's own tables."""
+def owns_database(path: Path) -> bool:
+    """Say whether an existing database holds mlxctl's tables and nothing else."""
 
-    with closing(
-        sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=10)
-    ) as connection:
-        rows = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')"
-        ).fetchall()
-    return tuple(
-        sorted(
-            name
-            for (name,) in rows
-            if name not in _TABLES and not name.startswith("sqlite_")
-        )
+    found = _tables(path)
+    return not found or found == _own_tables()
+
+
+def _require_own_tables(path: Path) -> None:
+    """Refuse a database without mlxctl's tables, before anything changes it.
+
+    An empty one is new. Tables that were added to mlxctl's own do no harm.
+    """
+
+    try:
+        found = _tables(path)
+    except sqlite3.Error as error:
+        problem = f"mlxctl cannot read {path} as its database ({error})"
+    else:
+        if not found or _own_tables().items() <= found.items():
+            return
+        problem = f"{path} is a database that mlxctl did not make"
+    raise ApplicationError(
+        "foreign_database",
+        f"{problem}, so mlxctl left it as it is and did nothing else. "
+        "MLXCTL_STATE_DIR, or XDG_STATE_HOME, sets the folder that it is in. If it "
+        "belongs to another program, set MLXCTL_STATE_DIR to another folder.",
     )
+
+
+@cache
+def _own_tables() -> Mapping[str, object]:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(_SCHEMA)
+        return _describe(connection)
+
+
+def _tables(path: Path) -> Mapping[str, object]:
+    with closing(
+        sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True, timeout=10)
+    ) as connection:
+        return _describe(connection)
+
+
+def _describe(connection: sqlite3.Connection) -> Mapping[str, object]:
+    """Map each table to its columns, and each view and trigger to its kind."""
+
+    return {
+        name: tuple(
+            connection.execute(
+                'SELECT name, upper(type), "notnull", pk FROM pragma_table_info(?)',
+                (name,),
+            )
+        )
+        if kind == "table"
+        else kind
+        for kind, name in connection.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE type IN ('table', 'view', 'trigger')"
+        ).fetchall()
+        if not name.startswith("sqlite_")
+    }
 
 
 def _identity(dto: Mapping[str, object], key: str, noun: str) -> str:
