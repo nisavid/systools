@@ -184,11 +184,20 @@ class RecordedRuns:
             if state is not ProcessState.GONE
         ]
         if problems:
+            # A process that started after the restart is later than the recorded
+            # one, so it is known to be another process.
+            otherwise = (
+                " If it is another program, restart the Mac first: after that, "
+                "mlxctl can tell."
+                if any(state is ProcessState.UNKNOWN for _run, state in outcomes)
+                else ""
+            )
             raise ApplicationError(
                 "service_still_running",
                 "; ".join(problems)
                 + ". mlxctl kept its records. Check each PID with `ps -p PID`, stop "
-                "the process if it is the service, and run the command again.",
+                "the process if it is the service, and run the command again."
+                + otherwise,
             )
 
 

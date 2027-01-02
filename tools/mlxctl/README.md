@@ -445,7 +445,9 @@ mlxctl stops it, provided that the process ID, start time, and owner all match
 the record. If it does not stop, or mlxctl cannot tell whether it is still the
 service, removal stops, names the service and process ID, and keeps mlxctl's
 state. Check the process with `ps -p PID`, stop it if it is the service, and run
-`mlxctl remove` again. Each run looks for these processes again.
+`mlxctl remove` again. If mlxctl cannot tell and the process is another program,
+restart the Mac before you run it again: a process that started after the restart
+cannot be the recorded one. Each run looks for these processes again.
 
 A Supervisor that you have not restarted since an older mlxctl version keeps
 using the old code. It cannot stop a running service that you deleted from

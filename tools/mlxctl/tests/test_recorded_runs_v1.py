@@ -121,8 +121,11 @@ def test_process_that_survives_keeps_its_record(store) -> None:
     record_process(store)
     process = ObservedProcess(survives=("terminate", "kill"))
 
-    with pytest.raises(ApplicationError, match="'coding' still runs as PID 4242"):
+    with pytest.raises(
+        ApplicationError, match="'coding' still runs as PID 4242"
+    ) as raised:
         RecordedRuns(store, process_factory=process).stop()
+    assert "another program" not in raised.value.message
 
     assert latest_state(store) == "ready"
 
@@ -156,8 +159,12 @@ def test_process_that_cannot_be_verified_is_neither_signalled_nor_forgotten(
     runs = RecordedRuns(store, process_factory=process)
 
     for check in (runs.require_gone, runs.stop):
-        with pytest.raises(ApplicationError, match="cannot tell whether PID 4242"):
+        with pytest.raises(
+            ApplicationError, match="cannot tell whether PID 4242"
+        ) as raised:
             check()
+        # Without this, a process that is not the service has no way forward.
+        assert "another program, restart the Mac" in raised.value.message
 
     assert process.signals == []
     assert latest_state(store) == "ready"
