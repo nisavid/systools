@@ -57,9 +57,8 @@ run's record, if one does not stop or cannot be identified.
 ## Product removal
 
 `mlxctl remove` drains and stops the services, unregisters the LaunchAgent,
-deletes its file if mlxctl wrote it, removes its client settings, and deletes the
-owned paths below. A rerun plans
-from what is left.
+deletes its file if mlxctl wrote it, removes its client settings, and deletes its
+own files in the folders below. A rerun plans from what is left.
 
 - `mlxd` stops its own Service Runs. If `mlxd` is down, or restarted after a
   running service was deleted from `config.toml`, mlxctl stops the recorded
@@ -77,16 +76,71 @@ from what is left.
   ownership records and backups, and deletes the rest. A later setup uses those
   records, so a removal after it can still restore the original values.
 - The LaunchAgent file is deleted only if it is a regular file, not a link, and
-  still matches the record. Otherwise it stays, also when an mlxctl version
+  still matches the record. It is renamed and checked once more first, like the
+  files below. Otherwise it stays, also when an mlxctl version
   without these records installed it. The job is unregistered either way, but
   macOS may register a file that stays again at the next login, inactive.
+
+What removal deletes in the folders:
+
+- It recognizes each file by the name that mlxctl gives it, and the configuration,
+  database, and token also by their content. Everything else stays, as does a
+  link. A `config.toml.lock` stays if it is not empty, an archived configuration if
+  its SHA-256 is not its name, and a token if its mode is not `0600`. A folder is
+  deleted only if it is empty.
+- A Runtime Installation is deleted whole if its ownership marker is valid. So is
+  an unfinished one: a folder that the current user owns, not a link, directly in
+  `runtimes/`, named `.<installation ID>.staging-<32 hexadecimal digits>`.
+  Any other folder there stays. So does either kind if any part of it is on
+  another device than `runtimes/`, as a separate volume mounted there is, or cannot
+  be read. A bind mount of the same file system has the same device and is not
+  detected.
+- Just before it deletes a file or a finished installation, removal renames it to
+  `.<name>.mlxctl-removing-<32 hexadecimal digits>` and checks that it is still the
+  one that was checked. The configuration and its archive, database, token, and lock file must also
+  have the same size and modification time. If not, the entry gets its name back.
+  Where that is not possible, for example for a file on a file system without hard
+  links, removal fails, and the message has both paths. An entry with such a name
+  always stays, and `stays` gives its earlier name. An unfinished installation is
+  not renamed.
+- If an item cannot be deleted, removal fails. The message has the full path of the
+  item, and of what is left of an installation. A rerun finishes the job.
+- Logs are deleted by name: `supervisor.log`, `<service>.log` for each service that
+  is configured or has a recorded run, and their rotated files. In a shared log
+  folder, that includes a file of the same name from another program.
+- The Hugging Face cache, `~/.codex`, `~/.hindsight`, adopted models and runtimes,
+  and everything in the `kept` list stay, even inside one of the folders. If
+  `config.toml` has an adopted model or runtime, wherever it is, the file stays
+  too, because only it says that the path is adopted. It goes once nothing in it is
+  adopted. `runtime adopt` and `model adopt` refuse a path that is in one of the
+  folders, or that holds one of them.
+- If `config.toml` is not a valid mlxctl configuration, removal fails with
+  `invalid_config` and deletes nothing. The message names the file, the problem,
+  and the environment variable that sets its folder.
+- Every command refuses a `state.sqlite3` whose tables do not have the columns of
+  mlxctl's own, with `foreign_database`. It checks this before it makes a folder or
+  sets a mode. If tables were added to mlxctl's own, mlxctl works, but removal
+  leaves the database.
+- If another process has locked the database, a command fails with `database_busy`,
+  at once or after up to about 10 seconds. If mlxctl may not read or write the
+  database or its folder, the code is `database_permissions`. Neither says whose
+  database it is.
+
+The plan's `removes` list has an entry for each folder, with the path and size of
+each item. Its `stays` list has an entry for each folder and reason, with `count`,
+up to five `names`, and a `note` on the folder's mode. The result repeats `stays`
+with what is left. The confirmation covers the folders, the configuration and its
+journal, the database, the token, Runtime Installations, and logs: if one appears
+or goes, the plan has changed and needs a new confirmation. It does not cover
+sizes, files that come and go such as locks, or what stays.
 
 Removal that leaves something is still complete and exits with status 0. The
 result has a `kept` list, which is empty if nothing stays. Each entry has `what`,
 `path`, and `reason`, with `backup_path` where there is a backup and `command`
 where a command deletes the item. It never holds the value of a setting.
 Human-readable output ends with the same list. The plan has a `kept` list too,
-with what is already known to stay.
+with what is already known to stay. It cannot say yet which settings of the clients
+that it removes have changed, so the result can list more.
 
 ## Owned paths
 

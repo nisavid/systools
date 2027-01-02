@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -32,21 +32,25 @@ from mlxctl.infrastructure.client_integrations import (
     CodexModelMetadata,
     LocalClientIntegrationFactory,
     SamplingProfile,
-    has_client_records,
     kept_client_settings,
+    records_to_remove,
 )
 from mlxctl.infrastructure.config_store import ConfigStore
 from mlxctl.infrastructure.gateway_credential import GatewayCredential
 from mlxctl.infrastructure.launchd import LaunchdAdapter
 from mlxctl.infrastructure.model_profiles import ModelProfileCatalogue
 from mlxctl.infrastructure.model_supply import (
+    CacheInventory,
     ModelInstallation,
     ModelProvenance,
     ModelRevision,
     ModelSupply,
+    shared_cache_root,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort, client_settings
+from mlxctl.infrastructure.owned_files import OwnedFiles, config_error
 from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.setup_port import without_empty
 from mlxctl.infrastructure.state_store import OperationalStateStore
 
 
@@ -147,17 +151,15 @@ class LaunchAgentRecord:
 
 
 class OwnedStateRemover:
-    """Remove only the exact product paths supplied by composition."""
+    """Delete the files that mlxctl made, and only those that were reviewed."""
 
     def __init__(
         self,
-        owned_paths: Sequence[Path],
+        owned_files: Callable[[], OwnedFiles],
         *,
-        client_records: Path,
         confirm_stopped: Callable[[], None],
     ) -> None:
-        self._owned = frozenset(path.expanduser().absolute() for path in owned_paths)
-        self._client_records = client_records
+        self._owned_files = owned_files
         self._confirm_stopped = confirm_stopped
 
     def execute(
@@ -167,49 +169,29 @@ class OwnedStateRemover:
             raise ApplicationError(
                 "confirmation_required", "product state removal requires confirmation"
             )
-        requested = tuple(
-            Path(str(item)).expanduser().absolute()
-            for item in cast(Iterable[object], parameters.get("paths", ()))
-        )
-        if any(path not in self._owned for path in requested):
-            raise ApplicationError(
-                "unsafe_path", "refusing to remove a path outside mlxctl ownership"
-            )
+        reviewed = {
+            str(item) for item in cast(Iterable[object], parameters.get("paths", ()))
+        }
         # The records being deleted are the only way to find these processes.
         self._confirm_stopped()
-        removed = []
-        for path in requested:
-            if path.is_symlink():
-                raise ApplicationError(
-                    "unsafe_path", f"refusing to follow product-state symlink: {path}"
-                )
-            for target in self._without_client_records(path):
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink(missing_ok=True)
-                removed.append(str(target))
-        return {"removed_paths": removed}
-
-    def _without_client_records(self, path: Path) -> tuple[Path, ...]:
-        """Spare the records of client settings that are still in place."""
-
-        # Any owned path can hold the records, a path can be relative, and a link
-        # can lead to them. Such a link stays, so that their path still works.
-        records = self._client_records
-        written = Path(os.path.abspath(path)), Path(os.path.abspath(records))
-        actual = path.resolve(), records.resolve()
-        if not has_client_records(records) or not any(
-            target.is_relative_to(holder) for holder, target in (written, actual)
-        ):
-            return (path,)
-        if path.is_symlink() or actual[0] == actual[1]:
-            return ()
-        return tuple(
-            target
-            for child in sorted(path.iterdir())
-            for target in self._without_client_records(child)
-        )
+        # What earlier steps changed, and what mlxd did until now, counts as well.
+        files = self._owned_files()
+        removed = [
+            str(item.path)
+            for item in files.listing().items
+            if (item.lasting is None or str(item.lasting) in reviewed)
+            and files.delete(item)
+        ]
+        failed = {}
+        for folder in files.listing().folders:
+            if (problem := files.delete_folder(folder)) is not None:
+                failed[folder] = problem
+            elif not folder.exists():
+                removed.append(str(folder))
+        return {
+            "removed_paths": removed,
+            "stays": without_empty(files.left(failed)),
+        }
 
 
 class SystemSetupPreflight:
@@ -569,11 +551,8 @@ def removal_inventory(
     the run as stopped.
     """
 
-    config = (
-        config_store.load().value
-        if config_store.exists
-        else validate_config({"schema_version": 1})
-    )
+    paths.require_removable()
+    config = removable_config(paths, config_store)
     # Every state a run went through is kept, so only the latest one is current.
     run_states = {
         str(item["service"]): item.get("state")
@@ -586,23 +565,109 @@ def removal_inventory(
         if state in {"starting", "ready", "unhealthy", "stopping"}
     }
     running = tuple(sorted(active.union(surviving)))
-    owned = tuple(
-        str(path)
-        for path in (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir)
-        if path.exists()
-    )
     cache = supply.inventory()
+    removing = records_to_remove(paths.state_dir / "clients", config.clients)
+    kept = kept_items(paths, launchd, removing=removing)
+    listing = _owned_files(
+        paths, config, run_states, cache, home, kept, removing=removing
+    ).listing()
     return RemovalInventory(
         running_services=running,
         registered=launchd.status().registered,
         launch_agent=str(plist) if (plist := launchd.owned_plist()) else None,
         client_integrations=tuple(sorted(config.clients)),
-        product_owned_paths=owned,
-        product_owned_bytes=sum(tree_size(Path(path)) for path in owned),
+        product_owned_paths=listing.lasting(),
+        product_owned_bytes=sum(tree_size(item.path) for item in listing.items),
         shared_cache_paths=tuple(str(item.snapshot_path) for item in cache.revisions),
         shared_cache_bytes=sum(item.size_on_disk for item in cache.revisions),
         unrelated_settings=(str(home / ".codex"), str(home / ".hindsight")),
-        kept=kept_items(paths, launchd, removing=config.clients),
+        kept=kept,
+        removes=listing.removes(tree_size),
+        stays=listing.stays,
+    )
+
+
+def files_to_remove(
+    paths: MlxctlPaths,
+    launchd: LaunchdAdapter,
+    config_store: ConfigStore[MlxctlConfig],
+    supply: ModelSupply,
+    home: Path,
+) -> OwnedFiles:
+    """Find mlxctl's files after every other removal step, with mlxd gone."""
+
+    runs = OperationalStateStore(paths.state_db).snapshots("service_run")
+    return _owned_files(
+        paths,
+        removable_config(paths, config_store),
+        {str(item["service"]) for item in runs if item.get("service")},
+        supply.inventory(),
+        home,
+        kept_items(paths, launchd),
+        stopped=True,
+    )
+
+
+def removable_config(
+    paths: MlxctlPaths, config_store: ConfigStore[MlxctlConfig]
+) -> MlxctlConfig:
+    """Load desired state, or refuse removal if the file is not mlxctl's."""
+
+    if not config_store.exists:
+        return validate_config({"schema_version": 1})
+    # Reading it through the store would first record it in the store's history.
+    if error := config_error(paths.config_file):
+        setting = paths.variables[0]
+        raise ApplicationError(
+            "invalid_config",
+            f"{paths.config_file} is not a valid mlxctl configuration ({error}), so "
+            f"mlxctl deleted nothing. {setting} sets the folder that it is in. If the "
+            f"file belongs to another program, set {setting} to the folder that mlxctl "
+            "used before. If it is mlxctl's, correct it.",
+            next_actions=("mlxctl remove",),
+        )
+    return config_store.load().value
+
+
+def _owned_files(
+    paths: MlxctlPaths,
+    config: MlxctlConfig,
+    recorded_services: Iterable[str],
+    cache: CacheInventory,
+    home: Path,
+    kept: Iterable[KeptItem],
+    *,
+    removing: Collection[str] = (),
+    stopped: bool = False,
+) -> OwnedFiles:
+    adopted = (
+        *(item.path for item in config.models.values() if item.provenance == "adopted"),
+        *(
+            item.root
+            for item in config.runtimes.values()
+            if item.provenance == "adopted"
+        ),
+    )
+    protected = {
+        shared_cache_root(),
+        home / ".codex",
+        home / ".hindsight",
+        # A snapshot is in `snapshots/` in the folder of its repository.
+        *(item.snapshot_path.parent.parent for item in cache.revisions),
+        *(
+            Path(path)
+            for item in kept
+            for path in (item.path, item.backup_path)
+            if path
+        ),
+    }
+    return OwnedFiles(
+        paths,
+        services={*config.services, *recorded_services},
+        protected=protected,
+        adopted=[Path(path) for path in adopted if path],
+        removing=removing,
+        stopped=stopped,
     )
 
 

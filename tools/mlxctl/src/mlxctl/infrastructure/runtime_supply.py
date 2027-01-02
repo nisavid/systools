@@ -781,11 +781,11 @@ def _first_link_outside(root: Path, link: Path) -> Path:
     return link
 
 
-_SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
+SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 
 
 def _validate_component(value: str, label: str) -> None:
-    if not _SAFE_COMPONENT.fullmatch(value):
+    if not SAFE_COMPONENT.fullmatch(value):
         raise RuntimeSupplyError(f"invalid {label}: {value!r}")
 
 

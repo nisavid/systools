@@ -491,13 +491,61 @@ Face cache.
 mlxctl remove
 ```
 
+mlxctl deletes only files that it recognizes as its own, and a folder only if
+that leaves it empty. The plan lists them under `Deletes`. What mlxctl leaves in
+its folders is under `Stays`, with the reason:
+
+- A file that mlxctl does not recognize keeps its folder. Often that is only a
+  `.DS_Store` from Finder. It does no harm, and you can delete the folder
+  yourself.
+- An install that was cut off leaves a folder such as
+  `runtimes/.optiq-0.3.3.staging-` with 32 more characters. mlxctl deletes it. If
+  the install was cut off at the very end, the folder already has its final name
+  but no ownership marker yet. It stays, as does any other folder in `runtimes/`
+  without a valid marker, because mlxctl cannot tell that it made it.
+- If a separate volume is mounted in an installation, the installation stays whole.
+  Unmount the volume and run `mlxctl remove` again. mlxctl does not notice a bind
+  mount of a folder on the same file system, so unmount that before you remove
+  mlxctl. An installation with a folder that mlxctl cannot read stays whole too.
+- An archived configuration whose content does not match its name stays, as does a
+  `gateway.token` whose mode is not `0600`.
+- If you adopted a model or runtime, `config.toml` stays, because only that file
+  says that you adopted it. Without it, a later removal could delete an adopted
+  folder as mlxctl's own. To let the file go, first move the adopted folders that
+  you want to keep out of mlxctl's folders. Then run `mlxctl service remove` for
+  each service that uses what you adopted, `mlxctl model uninstall` or `mlxctl
+  runtime remove` for what you adopted, and `mlxctl remove` again. Or delete the
+  file yourself.
+- Before mlxctl deletes a file or a finished installation, it renames it to check
+  it once more. An install that was cut off is not renamed. If removal is cut off
+  at that moment, or cannot give a file its name back, a name such as
+  `.config.toml.mlxctl-removing-` with 32 more characters is left. mlxctl never
+  deletes that. The plan says what it was named before, so you can rename it back or
+  delete it.
+- mlxctl set its folders to mode `0700`, so only you can open them, and did not
+  record the earlier mode. If a folder that stays should be open to others, change
+  its mode with `chmod`.
+
+If `config.toml` is not a valid mlxctl configuration, for example because
+`MLXCTL_CONFIG_DIR` names another program's folder, removal stops and deletes
+nothing. The message names the file, what is wrong with it, and the setting that
+points there. mlxctl also refuses to open a `state.sqlite3` that it did not make. If
+another process has locked the database, mlxctl says that it is in use. Try again
+in a moment. If you may not write to the database or its folder, the message says
+so.
+
 mlxctl deletes its state only when the process of every recorded Service Run is
 gone. If a process outlived the Supervisor, or the Supervisor could not stop it,
 mlxctl stops it, provided that the process ID, start time, and owner all match
 the record. If it does not stop, or mlxctl cannot tell whether it is still the
 service, removal stops, names the service and process ID, and keeps mlxctl's
 state. Check the process with `ps -p PID`, stop it if it is the service, and run
-`mlxctl remove` again. Each run looks for these processes again.
+`mlxctl remove` again. If mlxctl cannot tell and the process is another program,
+restart the Mac before you run it again: a process that started after the restart
+cannot be the recorded one. If mlxctl has no start time for the service, the
+message says so. Then mlxctl can only tell once no program has that process ID, so
+quit the other program, or restart the Mac. Each run looks for these processes
+again.
 
 A Supervisor that you have not restarted since an older mlxctl version keeps
 using the old code. It cannot stop a running service that you deleted from
@@ -549,8 +597,18 @@ mode. Inference prompts and responses are never stored there.
 | Runtime Installations | `~/.local/share/mlxctl/runtimes/` | `MLXCTL_DATA_DIR` |
 | Private logs | `~/Library/Logs/mlxctl/` | `MLXCTL_LOG_DIR` |
 
-mlxctl creates owned directories with mode `0700`. Runtime and model content,
-state, logs, and client ownership evidence do not belong in Git.
+If you set one of these variables, or an `XDG_*_HOME` variable, use a full path
+that starts with `/`, because `mlxctl remove` refuses an empty value, a relative
+path, and a `~` that your shell did not expand.
+
+Give mlxctl folders of its own. It sets each of them to mode `0700`, also one that
+existed before. A shared log folder is a poor idea: mlxctl writes to
+`supervisor.log` and to a log named after each Inference Service, such as
+`coding.log`, and `mlxctl remove` deletes the files with those names, whoever made
+them.
+
+Runtime and model content, state, logs, and client ownership evidence do not
+belong in Git.
 
 For launchd and deployment-tool integration, see
 [`docs/deployment-contract.md`](docs/deployment-contract.md). For the resource

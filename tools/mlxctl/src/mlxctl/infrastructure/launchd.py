@@ -16,6 +16,14 @@ from pathlib import Path
 from typing import Protocol
 
 from mlxctl.application.setup import KeptItem
+from mlxctl.infrastructure.checked_deletion import (
+    HELD,
+    Written,
+    delete_file,
+    entry_identity,
+    opened,
+    written_state,
+)
 
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
 _PID = re.compile(r"^\s*pid\s*=\s*(\d+)\s*$", re.MULTILINE)
@@ -188,7 +196,7 @@ class LaunchdAdapter:
 
         payload = self.preview()
         digest = hashlib.sha256(payload).hexdigest()
-        found, _ = self._installed()
+        found, *_ = self._installed()
         owned = found is None or found == self._record.digest(self._plist_path)
         if not owned:
             # An older record may match what is written now, or what another tool
@@ -224,7 +232,7 @@ class LaunchdAdapter:
     def owned_plist(self) -> Path | None:
         """Return the installed plist if it is still the one mlxctl recorded."""
 
-        found, _ = self._installed()
+        found, *_ = self._installed()
         if found is None or found != self._record.digest(self._plist_path):
             return None
         return self._plist_path
@@ -232,21 +240,25 @@ class LaunchdAdapter:
     def delete_owned_plist(self) -> bool:
         """Delete the installed plist only if it is still the recorded one."""
 
-        found, identity = self._installed()
+        found, identity, written = self._installed()
         if found is None or found != self._record.digest(self._plist_path):
             return False
-        current = self._plist_path.lstat()
-        if (current.st_dev, current.st_ino) != identity:
-            return False
-        self._plist_path.unlink()
-        return True
+        with opened(self._plist_path.parent, follow=True) as parent:
+            name = self._plist_path.name
+            if entry_identity(parent, name) != identity:
+                return False
+            if written_state(parent, name) != written:
+                return False
+            return delete_file(parent, self._plist_path, identity, written)
 
     def kept_plist(self) -> KeptItem | None:
         """Describe an installed plist that mlxctl must not delete."""
 
-        if not os.path.lexists(self._plist_path) or self.owned_plist() is not None:
+        if not os.path.lexists(self._plist_path):
+            return self._left_by_a_crash()
+        if self.owned_plist() is not None:
             return None
-        found, _ = self._installed()
+        found, *_ = self._installed()
         if not found:
             reason = "It is a link, or not a regular file that you own."
         elif self._record.digest(self._plist_path) is None:
@@ -260,22 +272,42 @@ class LaunchdAdapter:
             command=shlex.join(("rm", str(self._plist_path))),
         )
 
-    def _installed(self) -> tuple[str | None, tuple[int, int]]:
+    def _left_by_a_crash(self) -> KeptItem | None:
+        """Describe a plist that an interrupted deletion left under another name."""
+
+        try:
+            names = sorted(os.listdir(self._plist_path.parent))
+        except OSError:
+            return None
+        for name in names:
+            held = HELD.fullmatch(name)
+            if held and held[1] == self._plist_path.name:
+                path = self._plist_path.with_name(name)
+                return KeptItem(
+                    "LaunchAgent file",
+                    str(path),
+                    "A removal was cut off while it checked this file. It was named "
+                    f"{held[1]} before. Rename it back if it is yours, or delete it.",
+                    command=shlex.join(("rm", str(path))),
+                )
+        return None
+
+    def _installed(self) -> tuple[str | None, tuple[int, int], Written | None]:
         """Hash the installed plist: None if absent, empty if not a plain file."""
 
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
             descriptor = os.open(self._plist_path, flags)
         except FileNotFoundError:
-            return None, (0, 0)
+            return None, (0, 0), None
         except OSError:
-            return "", (0, 0)
+            return "", (0, 0), None
         with os.fdopen(descriptor, "rb") as stream:
             metadata = os.fstat(stream.fileno())
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != self._uid:
-                return "", (0, 0)
+                return "", (0, 0), None
             content = hashlib.sha256(stream.read()).hexdigest()
-        return content, (metadata.st_dev, metadata.st_ino)
+        return content, (metadata.st_dev, metadata.st_ino), Written.of(metadata)
 
     def register(self) -> LaunchdStatus:
         """Register the LaunchAgent without activating mlxd."""

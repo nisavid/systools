@@ -184,12 +184,33 @@ class RecordedRuns:
             if state is not ProcessState.GONE
         ]
         if problems:
+            unknown = [run for run, state in outcomes if state is ProcessState.UNKNOWN]
+            otherwise = ""
+            if any(not _has_start_time(run) for run in unknown):
+                # Whatever has the process ID looks the same, also after a restart.
+                otherwise = (
+                    " mlxctl did not record when the service started, so it cannot "
+                    "tell while any program has that PID. If it is another program, "
+                    "quit that program first, or restart the Mac."
+                )
+            elif unknown:
+                # A process that started after the restart is later than the recorded
+                # one, so it is known to be another process.
+                otherwise = (
+                    " If it is another program, restart the Mac first: after that, "
+                    "mlxctl can tell by the start time."
+                )
             raise ApplicationError(
                 "service_still_running",
                 "; ".join(problems)
                 + ". mlxctl kept its records. Check each PID with `ps -p PID`, stop "
-                "the process if it is the service, and run the command again.",
+                "the process if it is the service, and run the command again."
+                + otherwise,
             )
+
+
+def _has_start_time(run: RecordedRun) -> bool:
+    return bool(run.birth_token) and recorded_start_time(run.birth_token) is not None
 
 
 def await_supervisor_exit(

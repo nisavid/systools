@@ -9,14 +9,18 @@ operational state, and client files are real, inside a temporary home.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
 import socket
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,7 +37,13 @@ from typer.testing import CliRunner
 from mlxctl.application.catalogue import build_operation_catalogue
 from mlxctl.application.dispatch import ApplicationError, OperationRequest
 from mlxctl.application.setup import SetupPreflight
-from mlxctl.infrastructure import client_integrations, production, production_host
+from mlxctl.infrastructure import (
+    client_integrations,
+    owned_files,
+    production,
+    production_host,
+)
+from mlxctl.infrastructure.client_integrations import record_name
 from mlxctl.infrastructure.launchd import CommandResult
 from mlxctl.infrastructure.local_backend import LocalOperationBackend
 from mlxctl.infrastructure.model_intelligence import EvidenceState, TrustSignal
@@ -43,7 +53,8 @@ from mlxctl.infrastructure.model_supply import (
     VerificationResult,
 )
 from mlxctl.infrastructure.operation_ports import ClientOperationPort
-from mlxctl.infrastructure.paths_v1 import MlxctlPaths
+from mlxctl.infrastructure.owned_files import Area, OwnedFiles
+from mlxctl.infrastructure.paths_v1 import MlxctlPaths, resolve_paths
 from mlxctl.infrastructure.runtime_supply import (
     RuntimeProbeResult,
     RuntimeSupplyError,
@@ -71,6 +82,35 @@ STEPS = [
 ]
 
 
+class WrittenPaths:
+    """Record the paths that Python code creates, also those that exist only briefly.
+
+    Python reports a file opened relative to a folder by its name alone. It does not
+    report the side files that SQLite creates.
+    """
+
+    def __init__(self) -> None:
+        self.active: set[str] | None = None
+        sys.addaudithook(self._record)  # for good: Python has no way to remove it
+
+    def _record(self, event: str, arguments: tuple) -> None:
+        if self.active is None:
+            return
+        created: object = None
+        if event == "open":
+            path, _mode, flags = arguments
+            created = path if flags & os.O_CREAT else None
+        elif event in {"os.mkdir", "tempfile.mkstemp", "sqlite3.connect"}:
+            created = arguments[0]
+        elif event in {"os.rename", "os.link", "socket.bind"}:
+            created = arguments[1]
+        if created != ":memory:" and isinstance(created, str | bytes | os.PathLike):
+            self.active.add(os.fsdecode(created))
+
+
+written = WrittenPaths()
+
+
 def free_port() -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -82,6 +122,7 @@ class Mac:
 
     def __init__(self, root: Path) -> None:
         self.home = root
+        self.users: set[Path] = set()  # files that a test puts in mlxctl's folders
         self.paths = MlxctlPaths(
             root / "config", root / "state", root / "data", root / "logs"
         )
@@ -196,6 +237,38 @@ class Mac:
     @property
     def trust(self) -> tuple[dict, ...]:
         return OperationalStateStore(self.paths.state_db).snapshots("trust")
+
+    def check_written(self, created: set[str]) -> None:
+        """Check that removal knows every name that mlxctl wrote in its folders."""
+
+        clients = self.paths.state_dir / "clients"
+        files = OwnedFiles(
+            self.paths,
+            services=[SERVICE],
+            removing={record_name(path.name) for path in clients.glob("*")},
+        )
+        left = {
+            Path(row.folder, name)
+            for row in files.listing().stays
+            for name in row.names
+        }
+        assert left - self.users == set()
+
+        areas = {
+            self.paths.config_dir: Area.CONFIG,
+            self.paths.config_dir / ".config.toml.history": Area.HISTORY,
+            self.paths.state_dir: Area.STATE,
+            self.paths.state_dir / "clients": Area.CLIENTS,
+            self.paths.data_dir: Area.DATA,
+            self.paths.runtime_dir: Area.RUNTIMES,
+            self.paths.log_dir: Area.LOG,
+        }
+        for text in created:
+            path = Path(text)
+            if text and "/" not in text:  # relative to a folder that is open
+                assert any(files.writes(area, text) for area in Area), text
+            elif path.parent in areas and path not in areas and path not in self.users:
+                assert files.writes(areas[path.parent], path.name), path
 
     # What the tests replace
 
@@ -468,9 +541,14 @@ def mac(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mac]:
             return remove_state(remover, operation, parameters)
 
         monkeypatch.setattr(production_host.OwnedStateRemover, "execute", state_execute)
-        yield mac
-        mac.fail = None
-        mac.stop_daemon()
+        written.active = set()
+        try:
+            yield mac
+            mac.fail = None
+            mac.stop_daemon()
+        finally:
+            created, written.active = written.active, None
+        mac.check_written(created)
 
 
 def states(preview: Mapping[str, object]) -> dict[str, str]:
@@ -821,9 +899,16 @@ def test_setup_neither_returns_nor_stores_the_generated_text(
 
     assert result["results"]["verify.request"] == {"ok": True, "text_in": field}
     assert "INST" not in json.dumps(result)
-    stored = [path for path in mac.paths.state_dir.rglob("*") if path.is_file()]
+    # Stop the writer, so nothing moves between database files during the scan.
+    mac.stop_daemon()
+    stored = []
+    for path in mac.paths.state_dir.rglob("*"):
+        if path.is_file():  # Not the folders or the control socket.
+            # SQLite may delete its side files at any moment.
+            with contextlib.suppress(FileNotFoundError):
+                stored.append(path.read_bytes())
     assert stored
-    assert not any(b"INST" in path.read_bytes() for path in stored)
+    assert not any(b"INST" in content for content in stored)
 
 
 def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
@@ -834,7 +919,8 @@ def test_removal_goes_ahead_when_a_log_grew_after_the_preview(mac: Mac) -> None:
     removal = mac.preview("remove")
 
     with log.open("a") as stream:
-        stream.write("one more line\n")
+        # Far more than the database files can shrink between two previews.
+        stream.write("one more line\n" * 600_000)
 
     grown = mac.preview("remove")
     assert grown["freed_bytes_estimate"] > removal["freed_bytes_estimate"]
@@ -1164,35 +1250,45 @@ def test_setup_restores_what_an_interrupted_removal_undid(
     assert codex.read_text() == configured
 
 
-@pytest.mark.parametrize("folder", ["state_dir", "data_dir"])
+@pytest.mark.parametrize("stop", ["installation", "database"])
 def test_setup_restores_what_a_partial_deletion_removed(
-    mac: Mac, monkeypatch: pytest.MonkeyPatch, folder: str
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
     mac.setup()
     configured = mac.config
     removal = mac.preview("remove")
-    kept = getattr(mac.paths, folder)
-    rmtree = shutil.rmtree
+    unlink = os.unlink
 
-    def fail_at_folder(path, *arguments, **options):
-        if Path(path) == kept:
-            raise OSError("the folder is in use")
-        rmtree(path, *arguments, **options)
+    failures = [OSError("the folder is in use")]
+
+    def fail_halfway(_name: str, *, dir_fd: int) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            unlink(".mlxctl-runtime-owner.json", dir_fd=dir_fd)
+        raise OSError("the folder is in use")
+
+    def fail_at_database(path: Any, **options: Any) -> None:
+        if str(path).startswith(f".{mac.paths.state_db.name}.") and failures:
+            raise failures.pop()
+        unlink(path, **options)
 
     with monkeypatch.context() as patch:
-        patch.setattr(production_host.shutil, "rmtree", fail_at_folder)
+        if stop == "installation":
+            patch.setattr(owned_files.shutil, "rmtree", fail_halfway)
+        else:
+            patch.setattr(os, "unlink", fail_at_database)
         with pytest.raises(ApplicationError, match="the folder is in use"):
             mac.confirm(removal)
     assert not mac.paths.config_file.exists()
-    assert kept.exists()
+    assert mac.paths.state_db.exists()
 
     preview = mac.preview()
-    due = STEPS if folder == "data_dir" else STEPS[1:]  # all evidence is gone
-    assert ready(preview) == due
+    assert ready(preview) == STEPS[1:]
     assert mac.confirm(preview)["state"] == "complete"
 
     assert mac.config == configured
-    assert (mac.runtime_downloads, mac.model_downloads, mac.requests) == (1, 1, 2)
+    assert (mac.runtime_downloads, mac.model_downloads, mac.requests) == (2, 1, 2)
+    assert mac.confirm(mac.preview("remove"))["stays"] == []
+    assert not mac.paths.data_dir.exists()
 
 
 @pytest.fixture
@@ -1443,6 +1539,7 @@ def test_removal_names_a_model_catalog_it_cannot_read(
     target = catalog.with_suffix(".target")
     catalog.rename(target)
     catalog.symlink_to(target)
+    mac.users = {target, catalog, target.parent}
     config = tomlkit.parse(mac.paths.config_file.read_text())
     cast(dict, config["clients"]).pop("codex")
     mac.paths.config_file.write_text(tomlkit.dumps(config))
@@ -1573,3 +1670,283 @@ def test_removal_says_in_the_terminal_how_to_delete_the_launch_agent_file(
     summary = output[output.index("\nKept:\n") :]
     assert f"LaunchAgent file: {mac.plist}" in summary
     assert f"To delete it, run: rm {mac.plist}" in summary
+
+
+@pytest.mark.parametrize("value", ["~/foo", "data", ""])
+@pytest.mark.parametrize(
+    "variable",
+    ["MLXCTL_CONFIG_DIR", "MLXCTL_DATA_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"],
+)
+def test_removal_through_the_application_refuses_a_relative_folder(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    # A relative state or log folder already stops the application from opening.
+    mac.paths = resolve_paths(home=mac.home, environment={})
+    mac.setup()
+    reviewed = mac.preview("remove")
+    installed = mac.paths
+    work = mac.home / "work"
+    own = [mac.home / "foo/mine", work / "data/mine", work / "mine"]
+    for path in own:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    monkeypatch.setenv("HOME", str(mac.home))
+    monkeypatch.chdir(work)
+    codex = (mac.home / ".codex/config.toml").read_text()
+    mac.paths = resolve_paths(home=mac.home, environment={variable: value})
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(reviewed)):
+        with pytest.raises(ApplicationError, match=variable) as raised:
+            remove()
+        assert raised.value.code == "relative_path"
+
+    assert all(path.exists() for path in own)
+    assert mac.registered
+    assert mac.plist.exists()
+    assert mac._daemon is not None
+    assert mac._daemon.is_alive()
+    assert (mac.home / ".codex/config.toml").read_text() == codex
+    assert installed.config_file.exists()
+    assert installed.runtime_dir.exists()
+    mac.paths = installed
+    written.active = set()  # also has the relative folders
+
+
+def test_removal_deletes_folders_set_to_absolute_paths(mac: Mac) -> None:
+    mac.paths = resolve_paths(
+        home=mac.home,
+        environment={
+            "MLXCTL_CONFIG_DIR": str(mac.home / "c"),
+            "XDG_STATE_HOME": str(mac.home / "s"),
+            "MLXCTL_DATA_DIR": str(mac.home / "d"),
+            "MLXCTL_LOG_DIR": str(mac.home / "l"),
+        },
+    )
+    mac.setup()
+
+    assert mac.confirm(mac.preview("remove"))["state"] == "complete"
+
+    assert not any((mac.home / name).exists() for name in ("c", "s/mlxctl", "d", "l"))
+
+
+def test_removal_leaves_what_others_keep_in_the_same_folders(mac: Mac) -> None:
+    """Every folder is the home folder, or a folder that macOS programs share."""
+
+    mac.paths = resolve_paths(
+        home=mac.home,
+        environment={
+            "MLXCTL_CONFIG_DIR": str(mac.home / ".config"),
+            "MLXCTL_STATE_DIR": str(mac.home),
+            "MLXCTL_DATA_DIR": str(mac.home),
+            "MLXCTL_LOG_DIR": str(mac.home / "Library/Logs"),
+        },
+    )
+    mine = {
+        mac.home / name: f"content of {name}"
+        for name in (
+            "notes.txt",
+            ".config/git/config",
+            "Library/Logs/other.log",
+            "runtimes/python/bin/python",
+            "runtimes/.DS_Store",
+        )
+    }
+    for path, content in mine.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    mac.setup()
+    mac.users = {*mac.home.iterdir(), *mine, mac.home / "runtimes/python"}
+    mac.users |= {path for path in (mac.home / ".config").iterdir()}
+    outside = (mac.home / "hub", mac.home / "Library/LaunchAgents")
+    removal = mac.preview("remove")
+
+    # A new file of someone else does not change what was confirmed.
+    late = mac.home / "Library/Logs/late.log"
+    late.write_text("x")
+    mac.users.add(late)
+    result = mac.confirm(removal)
+
+    assert result["state"] == "complete"
+    assert {path: path.read_text() for path in mine} == mine
+    assert late.exists()
+    assert all(path.is_dir() for path in outside)
+    assert sorted(path.name for path in mac.home.iterdir()) == sorted(
+        [".codex", ".config", ".hindsight", "Library", "hub", "notes.txt", "runtimes"]
+    )
+    assert sorted(path.name for path in (mac.home / "runtimes").iterdir()) == [
+        ".DS_Store",
+        "python",
+    ]
+    assert [path.name for path in (mac.home / ".config").iterdir()] == ["git"]
+    rows = {(row["folder"], tuple(row["names"])) for row in result["stays"]}
+    assert (str(mac.home / "Library/Logs"), ("late.log", "other.log")) in rows
+    assert str(mac.home / "runtimes" / BUNDLE) not in json.dumps(result["stays"])
+
+
+def test_removal_refuses_a_new_installation_after_the_preview(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    stage = mac.paths.runtime_dir / f".{BUNDLE}.staging-{'0' * 32}"
+    stage.mkdir()
+
+    with pytest.raises(ApplicationError) as raised:
+        mac.confirm(removal)
+    assert raised.value.code == "stale_plan"
+
+    removal = mac.preview("remove")
+    assert str(stage) in json.dumps(removal["removes"])
+    assert mac.confirm(removal)["state"] == "complete"
+    assert not mac.paths.data_dir.exists()
+
+
+def test_removal_refuses_a_configuration_of_another_program(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    own = mac.paths.config_file.read_text()
+    mac.paths.config_file.write_text('theme = "dark"\n')
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(removal)):
+        with pytest.raises(ApplicationError) as raised:
+            remove()
+        assert raised.value.code == "invalid_config"
+        assert str(mac.paths.config_file) in raised.value.message
+        assert "MLXCTL_CONFIG_DIR" in raised.value.message
+
+    assert mac.registered
+    assert (mac.home / ".codex/config.toml").exists()
+    assert mac.paths.runtime_dir.exists()
+    copies = [
+        path
+        for path in mac.paths.config_dir.rglob("*")
+        if path.is_file() and "theme" in path.read_text()
+    ]
+    assert copies == [mac.paths.config_file]
+    mac.paths.config_file.write_text(own)
+
+
+def test_removal_lists_in_the_terminal_what_goes_and_what_stays(mac: Mac) -> None:
+    mac.setup()
+    mine = {
+        mac.paths.log_dir / name for name in ("a.txt", "b\x1b[2J\n.txt", ".DS_Store")
+    }
+    for path in mine:
+        path.write_text("mine")
+    unmarked = mac.paths.runtime_dir / "optiq-old"
+    unmarked.mkdir()
+    mac.users = {*mine, unmarked, mac.paths.runtime_dir}
+
+    plan = (
+        CliRunner()
+        .invoke(
+            build_cli(
+                mac._dispatcher(), build_operation_catalogue(), tui_launcher=lambda: 0
+            ),
+            ["remove"],
+            input="n\n",
+        )
+        .output
+    )
+
+    deletes = plan[plan.index("\nDeletes:\n") : plan.index("\nStays:\n")]
+    stays = plan[plan.index("\nStays:\n") :]
+    assert f"  {mac.paths.config_dir} (only if empty)\n" in deletes
+    assert "    config.toml (" in deletes
+    assert f"    {BUNDLE} (" in deletes
+    assert "a.txt" not in deletes
+    assert f"  {mac.paths.log_dir}: 3 items\n" in stays
+    assert r"    .DS_Store, a.txt, b\x1b[2J\n.txt" in stays
+    assert "\x1b[2J" not in plan
+    assert f"  {mac.paths.runtime_dir}: 1 item\n    optiq-old\n" in stays
+    assert stays.count("mode 0700") == 3  # the logs, data, and runtimes folders
+
+    result = mac.type("remove", "--yes")
+
+    assert "\nDeletes:\n" not in result
+    assert f"  {mac.paths.log_dir}: 3 items\n" in result[result.index("\nStays:\n") :]
+    assert all(path.read_text() == "mine" for path in mine)
+    assert "Stays:" not in mac.type("status")
+
+
+def test_removal_refuses_a_database_of_another_program(mac: Mac) -> None:
+    mac.setup()
+    removal = mac.preview("remove")
+    mac.stop_daemon()
+    own = mac.paths.state_db.rename(mac.home / "own.sqlite3")
+    with closing(sqlite3.connect(mac.paths.state_db)) as connection, connection:
+        for name in ("operations", "events", "snapshots", "metrics"):
+            connection.execute(f"CREATE TABLE {name} (mine)")
+    before = mac.paths.state_db.read_bytes()
+
+    for remove in (lambda: mac.preview("remove"), lambda: mac.confirm(removal)):
+        with pytest.raises(ApplicationError) as raised:
+            remove()
+        assert raised.value.code == "foreign_database"
+
+    assert mac.paths.state_db.read_bytes() == before
+    assert mac.paths.config_file.exists()
+    assert mac.paths.runtime_dir.exists()
+    own.rename(mac.paths.state_db)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_removal_keeps_an_adopted_installation_however_often_it_runs(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    mac.setup()
+    root = mac.paths.runtime_dir / BUNDLE
+    stage = mac.paths.runtime_dir / f".optiq-9.staging-{'0' * 32}"
+    (stage / "venv").mkdir(parents=True)
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    runtimes = cast(dict, config["runtimes"])
+    for name, path in (("optiq-1-adopted", root), ("optiq-9-adopted", stage / "venv")):
+        runtimes[name] = {
+            **runtimes[BUNDLE].unwrap(),
+            "provenance": "adopted",
+            "root": str(path),
+        }
+        runtimes[name].pop("bundle_id", None)
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+    mac.users = {mac.paths.config_file, root, stage, mac.paths.runtime_dir}
+    before = sorted(mac.paths.runtime_dir.rglob("*"))
+
+    if interrupted:
+        with monkeypatch.context() as patch:
+            patch.setattr(OwnedFiles, "delete_folder", fail_to_delete)
+            with pytest.raises(ApplicationError, match="interrupted here"):
+                mac.confirm(mac.preview("remove"))
+    for _ in range(2):
+        removal = mac.preview("remove")
+        assert "is adopted" in json.dumps(removal["stays"])
+        mac.confirm(removal)
+
+    assert sorted(mac.paths.runtime_dir.rglob("*")) == before
+    assert [path.name for path in mac.paths.config_dir.iterdir()] == ["config.toml"]
+
+
+def fail_to_delete(*_arguments: object) -> None:
+    raise OSError("interrupted here")
+
+
+@pytest.mark.parametrize("change", ["another profile", "no record"])
+def test_the_plan_says_which_client_records_removal_will_leave(
+    mac: Mac, change: str
+) -> None:
+    mac.setup()
+    clients = mac.paths.state_dir / "clients"
+    if change == "another profile":
+        config = tomlkit.parse(mac.paths.config_file.read_text())
+        cast(dict, config["clients"])["hindsight"]["profile"] = "another"
+        mac.paths.config_file.write_text(tomlkit.dumps(config))
+    else:
+        (clients / "codex.ownership.json").unlink()
+
+    removal = mac.preview("remove")
+    result = mac.confirm(removal)
+
+    left = {path.name for path in clients.iterdir()}
+    assert left
+    (planned,) = [row for row in removal["stays"] if row["folder"] == str(clients)]
+    assert set(planned["names"]) == left
+    assert removal["kept"] == result["kept"]
+    assert bool(result["kept"]) is (change == "another profile")
+    assert removal["stays"] == result["stays"]

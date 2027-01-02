@@ -44,6 +44,8 @@ from mlxctl.infrastructure.supervisor_v1 import (
     ProcessIdentity,
 )
 
+# Each service log has this many rotated files: `<service>.log.1` and so on.
+RETAINED_LOG_FILES = 3
 _SAFE_LOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _CONTENT_ADDRESSED_BLOB_NAME = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 _ALLOWED_PROCESS_ENVIRONMENT = frozenset(
@@ -145,7 +147,7 @@ class MacOSProcessLauncher:
         log_dir: Path,
         base_environment: Mapping[str, str] | None = None,
         max_log_bytes: int = 10 * 1024 * 1024,
-        retained_log_files: int = 3,
+        retained_log_files: int = RETAINED_LOG_FILES,
         popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         process_factory: Callable[[int], psutil.Process] = psutil.Process,
     ) -> None:

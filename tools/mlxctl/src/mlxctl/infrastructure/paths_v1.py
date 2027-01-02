@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from mlxctl.application.dispatch import ApplicationError
+
 
 @dataclass(frozen=True, slots=True)
 class MlxctlPaths:
@@ -15,6 +17,13 @@ class MlxctlPaths:
     state_dir: Path
     data_dir: Path
     log_dir: Path
+    # The environment variable that sets each folder above, in the same order.
+    variables: tuple[str, str, str, str] = (
+        "MLXCTL_CONFIG_DIR",
+        "MLXCTL_STATE_DIR",
+        "MLXCTL_DATA_DIR",
+        "MLXCTL_LOG_DIR",
+    )
 
     @property
     def config_file(self) -> Path:
@@ -46,6 +55,37 @@ class MlxctlPaths:
         ):
             _prepare_private_directory(path)
 
+    @property
+    def owned_dirs(self) -> tuple[Path, Path, Path, Path]:
+        """Return the folders that mlxctl writes to, and that removal empties."""
+
+        return self.config_dir, self.state_dir, self.data_dir, self.log_dir
+
+    def require_removable(self) -> None:
+        """Refuse removal unless every folder is an absolute path as written.
+
+        A relative path names another folder wherever mlxctl runs, and nothing
+        expands a `~` that the shell left alone.
+        """
+
+        wrong = [
+            variable
+            for variable, folder in zip(self.variables, self.owned_dirs, strict=True)
+            if not folder.is_absolute()
+        ]
+        if wrong:
+            raise ApplicationError(
+                "relative_path",
+                f"mlxctl remove changed nothing, because {' and '.join(wrong)} "
+                f"{'is' if len(wrong) == 1 else 'are'} not set to a full path. "
+                "A full path starts with / and has no ~ in place of your home "
+                "folder.",
+                next_actions=(
+                    f"set a full path in {' and '.join(wrong)}",
+                    "mlxctl remove",
+                ),
+            )
+
 
 def resolve_paths(
     *,
@@ -58,11 +98,21 @@ def resolve_paths(
     config_home = Path(env.get("XDG_CONFIG_HOME", user_home / ".config"))
     state_home = Path(env.get("XDG_STATE_HOME", user_home / ".local/state"))
     data_home = Path(env.get("XDG_DATA_HOME", user_home / ".local/share"))
+
+    def variable(override: str, base: str) -> str:
+        return base if override not in env and base in env else override
+
     return MlxctlPaths(
         config_dir=Path(env.get("MLXCTL_CONFIG_DIR", config_home / "mlxctl")),
         state_dir=Path(env.get("MLXCTL_STATE_DIR", state_home / "mlxctl")),
         data_dir=Path(env.get("MLXCTL_DATA_DIR", data_home / "mlxctl")),
         log_dir=Path(env.get("MLXCTL_LOG_DIR", user_home / "Library/Logs/mlxctl")),
+        variables=(
+            variable("MLXCTL_CONFIG_DIR", "XDG_CONFIG_HOME"),
+            variable("MLXCTL_STATE_DIR", "XDG_STATE_HOME"),
+            variable("MLXCTL_DATA_DIR", "XDG_DATA_HOME"),
+            "MLXCTL_LOG_DIR",
+        ),
     )
 
 

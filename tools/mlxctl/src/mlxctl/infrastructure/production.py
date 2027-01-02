@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -68,6 +69,7 @@ from mlxctl.infrastructure.production_host import (
     client_port,
     configured_model_installations,
     default_sampling,
+    files_to_remove,
     kept_items,
     plain,
     planned_client_table,
@@ -91,13 +93,18 @@ from mlxctl.infrastructure.setup_port import (
     OperationalSetupEvidenceStore,
     SetupOperationPort,
 )
-from mlxctl.infrastructure.state_store import OperationalStateStore
+from mlxctl.infrastructure.state_store import (
+    OperationalStateStore,
+    check_existing_database,
+)
 from mlxctl.infrastructure.supervisor_v1 import Supervisor
 from mlxctl.infrastructure.supply_ports import (
     ExactRevisionModelSecurity,
     ModelSupplyPort,
     RuntimeSupplyPort,
+    SupplyPortError,
     inspect_adopted_snapshot,
+    refuse_owned_runtime,
     verify_adopted_snapshot,
 )
 from mlxctl.infrastructure.system_adapters import (
@@ -118,6 +125,16 @@ class OperationOwner(Protocol):
     def execute(
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]: ...
+
+
+@contextmanager
+def _reporting_refused_adoption() -> Generator[None, None, None]:
+    """Let the command line report a refusal in the preview like any other error."""
+
+    try:
+        yield
+    except SupplyPortError as error:
+        raise ApplicationError("adoption_refused", str(error)) from error
 
 
 class _LocalModelSupply:
@@ -146,14 +163,15 @@ class _LocalModelSupply:
         return self._supply.resolve(repo_id, revision, offline=offline)
 
     def inspect_adoption(self, path: str):
-        return inspect_adopted_snapshot(
-            path,
-            forbidden_roots=self._adoption_forbidden_roots,
-            cached_roots=tuple(
-                revision.snapshot_path
-                for revision in self._supply.inventory().revisions
-            ),
-        )
+        with _reporting_refused_adoption():
+            return inspect_adopted_snapshot(
+                path,
+                forbidden_roots=self._adoption_forbidden_roots,
+                cached_roots=tuple(
+                    revision.snapshot_path
+                    for revision in self._supply.inventory().revisions
+                ),
+            )
 
     def verify(self, installation: ModelInstallation):
         if installation.provenance.source == "external-adopted":
@@ -209,6 +227,25 @@ class _ActivatingOperationOwner:
         self, operation: str, parameters: Mapping[str, object]
     ) -> Mapping[str, object]:
         self._activator.activate()
+        return self._remote.execute(operation, parameters)
+
+
+class _LocalRuntimeSupply:
+    """Refuse an adoption in the preview, before the daemon refuses it too."""
+
+    def __init__(
+        self, remote: OperationOwner, *, adoption_forbidden_roots: tuple[Path, ...]
+    ) -> None:
+        self._remote = remote
+        self._adoption_forbidden_roots = adoption_forbidden_roots
+
+    def check_adoption(self, path: str) -> None:
+        with _reporting_refused_adoption():
+            refuse_owned_runtime(path, self._adoption_forbidden_roots)
+
+    def execute(
+        self, operation: str, parameters: Mapping[str, object]
+    ) -> Mapping[str, object]:
         return self._remote.execute(operation, parameters)
 
 
@@ -426,6 +463,7 @@ def compose_local(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     executable = (executable or Path(sys.executable)).expanduser().absolute()
@@ -453,12 +491,7 @@ def compose_local(
         hub_supply,
         remote,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     client = client_port(resolved_home, paths, config_store, credential=credential)
     config_owner = _DeferredOperationOwner()
@@ -496,7 +529,9 @@ def compose_local(
     application = compose_application(
         paths=paths,
         activator=activator,
-        runtime_supply=remote,
+        runtime_supply=_LocalRuntimeSupply(
+            remote, adoption_forbidden_roots=paths.owned_dirs
+        ),
         model_supply=model,
         supervisor=_LocalSupervisorOwner(
             remote, launchd, paths.control_socket, state_store, config_store, runs
@@ -516,8 +551,14 @@ def compose_local(
         _DispatcherOwner(
             application,
             OwnedStateRemover(
-                (paths.config_dir, paths.state_dir, paths.data_dir, paths.log_dir),
-                client_records=paths.state_dir / "clients",
+                partial(
+                    files_to_remove,
+                    paths,
+                    launchd,
+                    config_store,
+                    hub_supply,
+                    resolved_home,
+                ),
                 confirm_stopped=confirm_stopped,
             ),
         )
@@ -577,6 +618,7 @@ def compose_daemon(
 
     resolved_home = (home or Path.home()).expanduser().resolve()
     paths = paths or resolve_paths(home=resolved_home)
+    check_existing_database(paths.state_db)
     paths.prepare()
     credential = GatewayCredential(paths.gateway_credential)
     credential.load_or_create()
@@ -593,6 +635,7 @@ def compose_daemon(
         config_store,
         paths.runtime_dir,
         catalogue=catalogue,
+        adoption_forbidden_roots=paths.owned_dirs,
     )
     hub_supply = ModelSupply(HuggingFaceHubClient())
     security = ExactRevisionModelSecurity(
@@ -603,12 +646,7 @@ def compose_daemon(
         hub_supply,
         config_store,
         security,
-        adoption_forbidden_roots=(
-            paths.config_dir,
-            paths.state_dir,
-            paths.data_dir,
-            paths.log_dir,
-        ),
+        adoption_forbidden_roots=paths.owned_dirs,
     )
 
     def load_config() -> MlxctlConfig:

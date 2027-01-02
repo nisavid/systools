@@ -121,8 +121,11 @@ def test_process_that_survives_keeps_its_record(store) -> None:
     record_process(store)
     process = ObservedProcess(survives=("terminate", "kill"))
 
-    with pytest.raises(ApplicationError, match="'coding' still runs as PID 4242"):
+    with pytest.raises(
+        ApplicationError, match="'coding' still runs as PID 4242"
+    ) as raised:
         RecordedRuns(store, process_factory=process).stop()
+    assert "another program" not in raised.value.message
 
     assert latest_state(store) == "ready"
 
@@ -143,6 +146,32 @@ def test_another_or_ended_process_is_left_alone(store, facts) -> None:
     assert process.signals == []
 
 
+def test_a_process_without_a_recorded_start_time_needs_a_free_process_id(
+    store,
+) -> None:
+    store.put_snapshot(
+        {
+            "kind": "service_run",
+            "id": "coding",
+            "version": 1,
+            "service": "coding",
+            "run_id": "run",
+            "state": "ready",
+            "pid": PID,
+        }
+    )
+    restarted = ObservedProcess(started=STARTED + 9999)
+    runs = RecordedRuns(store, process_factory=restarted)
+
+    with pytest.raises(ApplicationError, match="cannot tell") as raised:
+        runs.require_gone()
+
+    # Even a process that started after a restart cannot be told apart.
+    assert "after that, mlxctl can" not in raised.value.message
+    assert "did not record when" in raised.value.message
+    assert "quit that program" in raised.value.message
+
+
 @pytest.mark.parametrize(
     "facts",
     [{"started": psutil.AccessDenied(PID)}, {"uid": os.getuid() + 1}],
@@ -156,8 +185,12 @@ def test_process_that_cannot_be_verified_is_neither_signalled_nor_forgotten(
     runs = RecordedRuns(store, process_factory=process)
 
     for check in (runs.require_gone, runs.stop):
-        with pytest.raises(ApplicationError, match="cannot tell whether PID 4242"):
+        with pytest.raises(
+            ApplicationError, match="cannot tell whether PID 4242"
+        ) as raised:
             check()
+        # Without this, a process that is not the service has no way forward.
+        assert "another program, restart the Mac" in raised.value.message
 
     assert process.signals == []
     assert latest_state(store) == "ready"

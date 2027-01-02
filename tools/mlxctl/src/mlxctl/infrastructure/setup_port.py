@@ -30,6 +30,7 @@ from mlxctl.application.setup import (
     SetupPlanner,
     SetupPreflight,
     SetupRequest,
+    StayingItems,
     StepState,
 )
 from mlxctl.infrastructure.mutation_plan import plain as _plain
@@ -261,12 +262,15 @@ class SetupOperationPort:
         self._assert_plan_identity(parameters, preview)
         results: dict[str, object] = {}
         kept: list[dict[str, object]] = []
+        stays: list[object] = []
 
         def execute_step(step: PlanStep) -> SetupEvidence:
             if step.id == "state.remove":
                 # Why something stays is known only from the state deleted here.
-                kept.extend(_kept(self._kept_after_removal()))
-            result = self._execute_removal_step(step)
+                kept.extend(without_empty(self._kept_after_removal()))
+            result = dict(self._execute_removal_step(step))
+            if step.id == "state.remove":
+                stays.extend(cast(Iterable[object], result.pop("stays", ())))
             results[step.id] = result
             return SetupEvidence.complete(step, _json({"result": result}))
 
@@ -281,7 +285,8 @@ class SetupOperationPort:
                 next_actions=("mlxctl remove",),
             ) from error
         if "state.remove" not in results:
-            kept.extend(_kept(self._kept_after_removal()))
+            kept.extend(without_empty(self._kept_after_removal()))
+            stays.extend(without_empty(plan.stays))
         return {
             **preview,
             "state": "complete",
@@ -289,6 +294,7 @@ class SetupOperationPort:
             "results": _plain(results),
             "evidence": [_plain(item) for item in execution.evidence],
             "kept": kept,
+            "stays": stays,
         }
 
     def _setup_plan(self, parameters: Mapping[str, object]) -> SetupPlan:
@@ -542,14 +548,16 @@ class SetupOperationPort:
 
     def _removal_preview(self, plan: RemovalPlan) -> Mapping[str, object]:
         # Logs and the shared model cache can grow between the preview and the
-        # confirmation, so the size estimates are shown but not identified.
+        # confirmation, and files can appear that mlxctl leaves anyway. So sizes,
+        # `removes`, and `stays` are shown but not identified. The paths that the
+        # user confirms are an input of the last step.
         identity = _plan_identity(
             plan.steps,
             {
                 "references": plan.references,
                 "retained_paths": plan.retained_paths,
                 "retained_settings": plan.retained_settings,
-                "kept": _kept(plan.kept),
+                "kept": without_empty(plan.kept),
             },
         )
         return {
@@ -562,7 +570,9 @@ class SetupOperationPort:
             "retained_paths": list(plan.retained_paths),
             "retained_bytes_estimate": plan.retained_bytes_estimate,
             "retained_settings": list(plan.retained_settings),
-            "kept": _kept(plan.kept),
+            "kept": without_empty(plan.kept),
+            "removes": [_plain(folder) for folder in plan.removes],
+            "stays": without_empty(plan.stays),
         }
 
     def _execute_removal_step(self, step: PlanStep) -> Mapping[str, object]:
@@ -610,7 +620,11 @@ class SetupOperationPort:
             )
 
 
-def _kept(items: Sequence[KeptItem]) -> list[dict[str, object]]:
+def without_empty(
+    items: Sequence[KeptItem | StayingItems],
+) -> list[dict[str, object]]:
+    """Return items as mappings, without the fields that say nothing."""
+
     return [
         {key: value for key, value in asdict(item).items() if value is not None}
         for item in items

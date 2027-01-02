@@ -255,6 +255,10 @@ class LocalOperationBackend:
                 )
                 resolved["target"] = _plain(revision)
             resolved["current_installation"] = installation_name
+        elif request.name == "runtime.adopt":
+            check_adoption = getattr(self._runtime_supply, "check_adoption", None)
+            if callable(check_adoption):
+                check_adoption(str(parameters["path"]))
         elif request.name == "runtime.install":
             runtime = str(parameters.get("runtime", ""))
             channel = str(
@@ -306,6 +310,8 @@ class LocalOperationBackend:
     def _validate_request(self, request: OperationRequest) -> None:
         """Resolve named resources before returning an executable plan."""
         name = request.name
+        if name == "remove":
+            return  # names no resource, and explains a config.toml it cannot use
         config = self._config()
         if name == "runtime.inspect":
             _resource(

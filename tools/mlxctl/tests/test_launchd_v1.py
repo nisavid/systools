@@ -96,6 +96,49 @@ class TestInstalledPlist:
         assert self.adapter.delete_owned_plist() is False
         assert self.adapter.kept_plist() is None
 
+    @pytest.mark.parametrize("change", ["replace", "rewrite"])
+    def test_plist_that_changes_right_before_the_deletion_is_put_back(
+        self, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        self.adapter.install()
+        rename = os.rename
+
+        def change_then_rename(source, goal, **options) -> None:
+            if source == self.plist.name:
+                if change == "replace":
+                    self.plist.unlink()
+                self.plist.write_text("mine")
+            rename(source, goal, **options)
+
+        monkeypatch.setattr(os, "rename", change_then_rename)
+
+        assert self.adapter.delete_owned_plist() is False
+        assert self.plist.read_text() == "mine"
+        assert os.listdir(self.plist.parent) == [self.plist.name]
+
+    def test_plist_left_under_a_temporary_name_is_reported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.adapter.install()
+        rename = os.rename
+
+        def crash(*arguments, **options) -> None:
+            rename(*arguments, **options)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "rename", crash)
+            with pytest.raises(KeyboardInterrupt):
+                self.adapter.delete_owned_plist()
+        (left,) = self.plist.parent.iterdir()
+
+        kept = self.adapter.kept_plist()
+
+        assert kept is not None
+        assert kept.path == str(left)
+        assert self.plist.name in kept.reason
+        assert not left.name.endswith(".plist")  # so launchd does not load it
+
     def test_plist_that_mlxctl_wrote_is_updated_and_deleted(self) -> None:
         self.adapter.install()
         newer = self.adapter_for("/opt/mlxctl/bin/mlxd")

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from inspect import Parameter as SignatureParameter
 from inspect import Signature
 from operator import getitem
-from typing import TYPE_CHECKING, Annotated, cast
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import typer
 from rich.console import Console
@@ -147,7 +148,7 @@ def _add_command(
             if not confirmed:
                 Console().print("[bold]Resolved mutation plan[/bold]")
                 Console().print(Pretty(_plain(plan.value), expand_all=True))
-                _render_kept(plan.value)
+                _render_removal(plan.value)
                 if not typer.confirm("Apply this exact plan?"):
                     raise typer.Abort()
             parameters["confirmed"] = True
@@ -337,7 +338,7 @@ def _invoke(
         typer.echo(json.dumps(_plain(result.value), sort_keys=True, indent=2))
     else:
         Console().print(Pretty(_plain(result.value), expand_all=True))
-        _render_kept(result.value)
+        _render_removal(result.value)
     if operation in {"check", "service.check"} and result.value.get("state") not in {
         "ok",
         "ready",
@@ -350,23 +351,73 @@ def _invoke(
             raise typer.Exit(1)
 
 
-def _render_kept(value: Mapping[str, object]) -> None:
-    """End a removal plan or result with what stays on the Mac, and why."""
+def _render_removal(value: Mapping[str, object]) -> None:
+    """End a removal plan or result with what goes, what stays, and why."""
 
     plan = value.get("plan")
     sources = [value.get("resource"), *(plan if isinstance(plan, tuple | list) else ())]
     for source in sources:
-        kept = source.get("kept") if isinstance(source, Mapping) else None
-        if not isinstance(kept, tuple | list) or not kept:
+        if not isinstance(source, Mapping):
             continue
-        typer.echo("\nKept:")
-        for item in kept:
-            typer.echo(f"  {item['what']}: {item['path']}")
-            typer.echo(f"    {item['reason']}")
-            if "backup_path" in item:
-                typer.echo(f"    Backup of the original file: {item['backup_path']}")
-            if "command" in item:
-                typer.echo(f"    To delete it, run: {item['command']}")
+        # A result repeats its plan, but what it deleted is not there to list.
+        planned = source.get("state") != "complete"
+        if planned and (removes := _items(source, "removes")):
+            typer.echo("\nDeletes:")
+            for folder in removes:
+                typer.echo(
+                    f"  {_printable(folder['folder'])} ({folder['folder_deleted']})"
+                )
+                for item in folder["items"]:
+                    name = _printable(PurePath(item["path"]).name)
+                    typer.echo(f"    {name} ({_size(item['bytes'])})")
+        if stays := _items(source, "stays"):
+            typer.echo("\nStays:")
+            for row in stays:
+                count, names = row["count"], [_printable(name) for name in row["names"]]
+                typer.echo(
+                    f"  {_printable(row['folder'])}"
+                    + (f": {count} item{'s' * (count != 1)}" if count else "")
+                )
+                if names:
+                    more = f", and {count - len(names)} more" * (count > len(names))
+                    typer.echo(f"    {', '.join(names)}{more}")
+                typer.echo(f"    {_printable(row['reason'])}")
+                if "note" in row:
+                    typer.echo(f"    {row['note']}")
+        if kept := _items(source, "kept"):
+            typer.echo("\nKept:")
+            for item in kept:
+                typer.echo(f"  {item['what']}: {item['path']}")
+                typer.echo(f"    {item['reason']}")
+                if "backup_path" in item:
+                    typer.echo(
+                        f"    Backup of the original file: {item['backup_path']}"
+                    )
+                if "command" in item:
+                    typer.echo(f"    To delete it, run: {item['command']}")
+
+
+def _items(source: Mapping[str, object], key: str) -> Sequence[Mapping[str, Any]]:
+    items = source.get(key)
+    return items if isinstance(items, tuple | list) else ()
+
+
+def _printable(text: object) -> str:
+    """Escape what a file name could use to change the terminal or the layout."""
+
+    return "".join(
+        character if character.isprintable() else ascii(character)[1:-1]
+        for character in str(text)
+    )
+
+
+def _size(size: int) -> str:
+    amount = float(size)
+    for unit in ("bytes", "KB", "MB"):
+        if amount < 1000:
+            return f"{amount:.0f} {unit}"
+        amount /= 1000
+    return f"{amount:.1f} GB"
 
 
 def _render_error(error: ApplicationError, *, json_output: bool) -> None:
