@@ -1321,8 +1321,14 @@ def kept_client_settings(
         if name in removing:
             continue
         try:
-            manifest = _load_manifest(record, name, False)
-        except (OSError, ValueError, ClientIntegrationConflict):
+            kept.extend(_kept_by_record(record, name))
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            ClientIntegrationConflict,
+        ):
             kept.append(
                 KeptItem(
                     f"{name.title()} ownership record",
@@ -1330,34 +1336,38 @@ def kept_client_settings(
                     "mlxctl cannot read it.",
                 )
             )
-            continue
-        kept.extend(
-            KeptItem(
-                f"{name.title()} setting {'.'.join(item['path'])}",
-                str(manifest["config_path"]),
-                "mlxctl did not set it back: it changed after mlxctl set it, or its "
-                "client is no longer configured.",
-                str(manifest["backup_path"]),
-            )
-            for item in _owned_fields(manifest)
-        )
-        catalog = manifest.get("catalog")
-        if isinstance(catalog, dict):
-            path = Path(str(catalog["path"]))
-            current, exists = _read(path)
-            if exists and _digest(current) not in {
-                catalog.get("applied_digest"),
-                catalog.get("before_digest"),
-            }:
-                kept.append(
-                    KeptItem(
-                        f"{name.title()} model catalog",
-                        str(path),
-                        "It changed after mlxctl wrote it.",
-                        str(catalog["backup_path"]) if catalog.get("existed") else None,
-                    )
-                )
     return tuple(kept)
+
+
+def _kept_by_record(record: Path, name: str) -> list[KeptItem]:
+    manifest = _load_manifest(record, name, False)
+    kept = [
+        KeptItem(
+            f"{name.title()} setting {'.'.join(item['path'])}",
+            str(manifest["config_path"]),
+            "mlxctl did not set it back: it changed after mlxctl set it, or its "
+            "client is no longer configured.",
+            str(manifest["backup_path"]),
+        )
+        for item in _owned_fields(manifest)
+    ]
+    catalog = manifest.get("catalog")
+    if isinstance(catalog, dict):
+        path = Path(str(catalog["path"]))
+        backup = str(catalog["backup_path"]) if catalog.get("existed") else None
+        try:
+            current, exists = _read(path)
+        except (OSError, ValueError):  # a link, for example
+            reason = "mlxctl cannot read it."
+        else:
+            written = {catalog.get("applied_digest"), catalog.get("before_digest")}
+            if not exists or _digest(current) in written:
+                return kept
+            reason = "It changed after mlxctl wrote it."
+        kept.append(
+            KeptItem(f"{name.title()} model catalog", str(path), reason, backup)
+        )
+    return kept
 
 
 def _load_manifest(path: Path, integration: str, optional: bool) -> dict[str, object]:

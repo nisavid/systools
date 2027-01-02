@@ -1436,11 +1436,45 @@ def test_removal_keeps_a_model_catalog_that_was_edited(mac: Mac) -> None:
     assert catalog.read_text() == "{}"
 
 
-def test_removal_names_an_ownership_record_it_cannot_read(mac: Mac) -> None:
+def test_removal_names_a_model_catalog_it_cannot_read(
+    mac: Mac, edited_codex: Path
+) -> None:
+    catalog = mac.paths.state_dir / "clients/codex-model-catalog.json"
+    target = catalog.with_suffix(".target")
+    catalog.rename(target)
+    catalog.symlink_to(target)
+    config = tomlkit.parse(mac.paths.config_file.read_text())
+    cast(dict, config["clients"]).pop("codex")
+    mac.paths.config_file.write_text(tomlkit.dumps(config))
+
+    kept = mac.confirm(mac.preview("remove"))["kept"]
+
+    assert {item["path"] for item in kept[:-1]} == {str(edited_codex)}
+    assert (kept[-1]["what"], kept[-1]["path"], kept[-1]["reason"]) == (
+        "Codex model catalog",
+        str(catalog),
+        "mlxctl cannot read it.",
+    )
+    assert catalog.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "damaged",
+        '{"schema_version": 1, "integration": "codex", "fields": [{"path": ["a"]}]}',
+        '{"schema_version": 1, "integration": "codex", "fields": [1]}',
+        '{"schema_version": 1, "integration": "codex", "fields": [], "catalog": {}}',
+    ],
+    ids=["not JSON", "no config path", "no field", "no catalog path"],
+)
+def test_removal_names_an_ownership_record_it_cannot_read(
+    mac: Mac, content: str
+) -> None:
     clients = mac.paths.state_dir / "clients"
     clients.mkdir(parents=True, mode=0o700)
     record = clients / "codex.ownership.json"
-    record.write_text("damaged")
+    record.write_text(content)
 
     (kept,) = mac.confirm(mac.preview("remove"))["kept"]
 
